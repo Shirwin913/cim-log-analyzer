@@ -1,0 +1,2075 @@
+/* CIM Log 分析 — 網頁主程式（不需要伺服器，直接開 index.html 即可） */
+(function () {
+  'use strict';
+
+  const P = window.LogParsers;
+  const $ = (s, r) => (r || document).querySelector(s);
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+  const MIN = 60000, HOUR = 3600000, DAY = 86400000;
+  const PAGE = 200;
+
+  const CATS = {
+    alarm: { label: '警報', color: 'var(--c-alarm)' },
+    fail: { label: '失敗回報', color: 'var(--c-fail)' },
+    error: { label: 'ERROR', color: 'var(--c-error)' },
+    timeout: { label: '逾時', color: 'var(--c-warn)' },
+    warn: { label: 'WARN', color: 'var(--c-warn)' },
+  };
+  const CAT_ORDER = ['alarm', 'fail', 'error', 'timeout', 'warn'];
+  // 趨勢圖的堆疊順序（由下往上）
+  const SERIES = [
+    { key: 'alarm', label: '警報', color: 'var(--c-alarm)', cats: ['alarm'] },
+    { key: 'warn', label: 'WARN／逾時', color: 'var(--c-warn)', cats: ['warn', 'timeout'] },
+    { key: 'fail', label: '失敗回報', color: 'var(--c-fail)', cats: ['fail'] },
+    { key: 'error', label: 'ERROR', color: 'var(--c-error)', cats: ['error'] },
+  ];
+  const SRC_LABEL = { CMD: 'CMD', SML: 'SML', TRACE: 'Trace' };
+  const SRC_DESC = { CMD: 'EAP 指令（JSON）', SML: 'SECS 訊息', TRACE: '劇本執行過程' };
+
+  const S = {
+    files: [], all: [], ev: [], tidIdx: new Map(), lots: [], boxes: new Map(), groups: [], scen: [],
+    tab: 'overview', chartDay: '',
+    tl: defaultTl(),
+    anom: { cat: '', open: null, by: 'lot', openLot: null, openSub: null },
+    lotView: { q: '', sel: null, withOthers: true, raw: false },
+    scenView: { q: '', sort: 'max' },
+  };
+  function defaultTl() {
+    return { src: { CMD: true, SML: true, TRACE: true }, cat: '', q: '', from: null, to: null, lot: '', group: '', groupLabel: '', page: 0, open: null };
+  }
+
+  /* ================= 格式化 ================= */
+
+  const pad = (n, w) => String(n).padStart(w || 2, '0');
+  const tzOff = new Date().getTimezoneOffset() * MIN;
+  const alignLocal = (t, step) => Math.floor((t + -tzOff) / step) * step + tzOff;
+
+  function fmt(ts, withMs) {
+    const d = new Date(ts);
+    return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) +
+      (withMs === false ? '' : '.' + pad(d.getMilliseconds(), 3));
+  }
+  function fmtDay(ts) { const d = new Date(ts); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  function fmtHM(ts) { const d = new Date(ts); return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
+  function fmtMD(ts) { const d = new Date(ts); return pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  function fmtRange(a, b) {
+    if (a == null) return '—';
+    return fmtDay(a) === fmtDay(b) ? fmt(a, false) + ' ~ ' + fmt(b, false).slice(6) : fmt(a, false) + ' ~ ' + fmt(b, false);
+  }
+  function fmtDur(ms) {
+    if (ms == null) return '—';
+    if (ms < 1000) return ms + ' ms';
+    if (ms < 60000) return (ms / 1000).toFixed(ms < 10000 ? 2 : 1) + ' 秒';
+    if (ms < 3600000) return Math.floor(ms / 60000) + ' 分 ' + Math.round((ms % 60000) / 1000) + ' 秒';
+    return Math.floor(ms / 3600000) + ' 小時 ' + Math.round((ms % 3600000) / 60000) + ' 分';
+  }
+  function fmtSize(b) { return b > 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.round(b / 1024) + ' KB'; }
+  const num = n => n.toLocaleString('zh-TW');
+  function toInput(ts) {
+    if (ts == null) return '';
+    const d = new Date(ts);
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+  function fromInput(v) { if (!v) return null; const t = new Date(v).getTime(); return isNaN(t) ? null : t; }
+
+  function catBadge(cat) {
+    if (!cat) return '';
+    const c = CATS[cat];
+    return '<span class="badge"><i class="dot" style="background:' + c.color + '"></i>' + c.label + '</span>';
+  }
+  const srcTag = s => '<span class="src">' + SRC_LABEL[s] + '</span>';
+
+  /* ================= 載入檔案 ================= */
+
+  let statusTimer = null;
+  function status(msg, autoHide) {
+    const el = $('#status');
+    el.textContent = msg; el.hidden = false;
+    clearTimeout(statusTimer);
+    if (autoHide) statusTimer = setTimeout(() => { el.hidden = true; }, autoHide);
+  }
+
+  async function loadFiles(list) {
+    list = list.filter(f => f && f.size > 0);
+    if (!list.length) { status('沒有可讀取的檔案（檔案是空的，或沒有選到檔案）', 5000); return; }
+    let n = 0, added = 0, unknown = 0, failed = 0, dup = 0;
+    for (const f of list) {
+      n++;
+      status('解析中… ' + n + ' / ' + list.length + '　' + f.name);
+      const path = f.relPath || f.webkitRelativePath || f.name;
+      if (S.files.some(x => x.info.path === path && x.info.size === f.size)) { dup++; continue; } // 重複放入就略過
+      await new Promise(r => setTimeout(r, 0)); // 讓畫面有機會更新進度
+      let buf;
+      try { buf = await f.arrayBuffer(); } catch (err) { failed++; console.warn('讀不到檔案', path, err); continue; }
+      let name = f.name;
+      if (S.files.some(x => x.info.name === name)) { let k = 2; while (S.files.some(x => x.info.name === name + ' (' + k + ')')) k++; name = name + ' (' + k + ')'; }
+      const r = P.parseFile(name, buf);
+      r.info.path = path;
+      if (!r.info.type) unknown++;
+      S.files.push({ info: r.info, events: r.events, on: !!r.info.type });
+      added++;
+    }
+    S.files.sort((a, b) => (a.info.type || 'Z').localeCompare(b.info.type || 'Z') || a.info.name.localeCompare(b.info.name));
+    if (added) rebuild();
+    const bad = failed + readErrors;
+    status((added ? '已載入 ' + added + ' 個檔案，共 ' + num(S.all.length) + ' 筆事件' : (dup ? '這些檔案已經載入過了' : '沒有載入任何檔案')) +
+      (unknown ? '（' + unknown + ' 個無法辨識的檔案已略過）' : '') + (bad ? '。有 ' + bad + ' 個檔案讀不到，' + READ_HINT : ''), bad ? 10000 : 3500);
+    readErrors = 0;
+  }
+
+  // 拖放資料夾：遞迴讀取
+  let readErrors = 0;
+  const READ_HINT = '如果檔案在 OneDrive 上只存在雲端，請先在檔案總管對資料夾按右鍵 →「一律保留在此裝置上」，或改用「選擇資料夾」。';
+  function readEntry(entry, prefix) {
+    return new Promise(resolve => {
+      if (entry.isFile) {
+        entry.file(f => { f.relPath = prefix + f.name; resolve([f]); }, () => { readErrors++; resolve([]); });
+      } else if (entry.isDirectory) {
+        const reader = entry.createReader();
+        const all = [];
+        const next = () => reader.readEntries(async ents => {
+          if (!ents.length) {
+            const nested = await Promise.all(all.map(e => readEntry(e, prefix + entry.name + '/')));
+            resolve(nested.flat());
+          } else { all.push(...ents); next(); }
+        }, () => { readErrors++; resolve([]); });
+        next();
+      } else resolve([]);
+    });
+  }
+
+  function rebuild() {
+    const all = [];
+    for (const f of S.files) for (const e of f.events) all.push(e);
+    all.sort((a, b) => a.ts - b.ts);
+    all.forEach((e, i) => { e.id = i; });
+    S.all = all;
+    refreshActive();
+  }
+
+  function refreshActive() {
+    const on = new Set(S.files.filter(f => f.on).map(f => f.info.name));
+    S.ev = S.all.filter(e => on.has(e.file));
+    S.tidIdx = new Map();
+    for (const e of S.ev) if (e.tid != null) { const a = S.tidIdx.get(e.tid); if (a) a.push(e); else S.tidIdx.set(e.tid, [e]); }
+    S.lots = buildLots(S.ev);
+    S.boxes = buildBoxes(S.ev);
+    Object.assign(S, buildRuns(S.ev)); // 要在 buildGroups 之前：失敗分支的劇本會被標成「失敗回報」
+    S.jobs = buildJobs();
+    S.ports = buildPorts();
+    markModes();
+    S.gb = buildGB();
+    S.gb.issues = gbIssues(S.gb.recs);
+    S.groups = buildGroups(S.ev);
+    S.anomLot = attributeAnoms();
+    S.scen = buildScenarios(S.ev);
+    const days = new Set(S.ev.map(e => fmtDay(e.ts)));
+    if (S.chartDay && !days.has(S.chartDay)) S.chartDay = '';
+    const has = S.files.length > 0;
+    $('#drop').hidden = has;
+    $('#loaded').hidden = !has;
+    $('#btnClear').hidden = !has;
+    $('#quick').hidden = !has;
+    render();
+  }
+
+  /* ================= 衍生資料 ================= */
+
+  function buildLots(ev) {
+    const m = new Map();
+    for (const e of ev) {
+      if (e.src !== 'CMD' || !e.lot) continue;
+      let L = m.get(e.lot);
+      if (!L) {
+        L = { lot: e.lot, events: [], cassettes: new Set(), ports: new Set(), eqps: new Set(), recipe: null, oper: null, qty: null,
+          mvin: null, mvout: null, jobStart: null, jobEnd: null, fails: 0, first: e.ts, last: e.ts };
+        m.set(e.lot, L);
+      }
+      L.events.push(e);
+      L.last = e.ts;
+      if (e.cassette) L.cassettes.add(e.cassette);
+      if (e.port) L.ports.add(e.port);
+      if (e.eqp) L.eqps.add(e.eqp);
+      const d = e.data || {};
+      if (e.recipe && (!L.recipe || e.tag === 'MVIN')) L.recipe = e.recipe;
+      if (d.LOT_OPER && d.LOT_OPER !== 'NA') L.oper = d.LOT_OPER;
+      if (d.QTY && d.QTY !== 'NA') L.qty = d.QTY;
+      if (e.tag === 'MVIN' && L.mvin == null) L.mvin = e.ts;
+      if (e.tag === 'MVOUT') L.mvout = e.ts;
+      if (e.tag === 'JOB_STATUS' && d.JOB_STATUS === 'JOB_START' && L.jobStart == null) L.jobStart = e.ts;
+      if (e.tag === 'JOB_STATUS' && d.JOB_STATUS === 'JOB_END') L.jobEnd = e.ts;
+      if (e.cat === 'fail') L.fails++;
+    }
+    const out = [...m.values()];
+    const alarms = lotAlarmPool(ev);
+    for (const L of out) {
+      L.status = L.mvout ? '已出站' : L.jobEnd ? '作業結束' : L.jobStart ? '作業中' : L.mvin ? '已進站' : '未進站';
+      L.dur = L.mvin != null && L.mvout != null ? L.mvout - L.mvin : null;
+      L.flow = checkFlow(L);
+      // 機台警報不帶批號：取同一台機台、從進站（沒有就用第一筆紀錄）到出站（沒有就用最後一筆紀錄）之間發生的警報
+      const lo = L.mvin != null ? L.mvin : L.first, hi = L.mvout != null ? L.mvout : L.last;
+      L.alarms = alarms.filter(a => a.ts >= lo && a.ts <= hi && (!a.eqp || !L.eqps.size || L.eqps.has(a.eqp)));
+      L.alarmGroups = groupAlarms(L.alarms);
+    }
+    return out.sort((a, b) => a.first - b.first);
+  }
+
+  // 所有「發生」的警報；CMD 和 SML 常常記錄同一個警報，同 ALID 5 秒內的 SML 紀錄視為重複
+  function lotAlarmPool(ev) {
+    const list = ev.filter(e => e.cat === 'alarm' && e.alid).sort((a, b) => a.ts - b.ts);
+    const cmd = list.filter(e => e.src === 'CMD');
+    return list.filter(e => e.src === 'CMD' || !cmd.some(c => c.alid === e.alid && Math.abs(c.ts - e.ts) <= 5000));
+  }
+
+  function groupAlarms(list) {
+    const g = new Map();
+    for (const a of list) {
+      let x = g.get(a.alid);
+      if (!x) { x = { alid: a.alid, text: a.altx || a.title, items: [] }; g.set(a.alid, x); }
+      x.items.push(a);
+    }
+    return [...g.values()].sort((a, b) => b.items.length - a.items.length || a.items[0].ts - b.items[0].ts);
+  }
+
+  function alarmCard(L) {
+    if (!L.alarms.length) return '';
+    const rows = L.alarmGroups.map(g => '<tr><td class="mono num">' + esc(g.alid) + '</td><td class="wrap">' + esc(g.text) + '</td><td class="num"><b>' + g.items.length + '</b></td>' +
+      '<td class="wrap">' + g.items.slice(0, 12).map(a => '<button class="linkbtn mono" data-act="ctx" data-id="' + a.id + '">' + fmt(a.ts, false).slice(-8) + '</button>').join(' ') +
+      (g.items.length > 12 ? ' <span class="muted">…還有 ' + (g.items.length - 12) + ' 次</span>' : '') + '</td></tr>').join('');
+    return '<div class="flow"><div class="flow-head"><h3>作業期間的機台警報　<span class="muted">' + esc([...L.eqps].join(', ')) + '，' +
+      (L.mvin != null ? '進站' : '第一筆紀錄') + '到' + (L.mvout != null ? '出站' : '最後一筆紀錄') + '之間</span></h3>' +
+      '<span class="badge"><i class="dot" style="background:' + CATS.alarm.color + '"></i>' + L.alarms.length + ' 次 / ' + L.alarmGroups.length + ' 種</span></div>' +
+      '<div class="tbl-wrap"><table><thead><tr><th class="num">ALID</th><th>警報內容</th><th class="num">次數</th><th>發生時間（點時間看前後 30 秒）</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+      '<p class="muted small">警報本身不帶批號，這裡是依時間和機台對應的。同一時間機台上只有這一批時才準確。</p></div>';
+  }
+
+  /* ---------- 開門掃片（SEMI E87 Carrier / Slot Map 確認） ----------
+     1. EAP 送 S3F17 ProceedWithCarrier（不帶屬性）：確認盒號，允許機台夾盒、開門
+     2. 機台掃片，送 S6F11 CEID 87543：每一格的狀態（1 空、3 有片；E87 另有 0 未定義、2 有東西、4 疊片、5 斜插）
+     3. EAP 呼叫 SlotMapCompareService 和 MES 片數比對（Trace）
+     4. EAP 再送 S3F17 ProceedWithCarrier，帶 SlotMap、片數、每格的批號與片號 */
+  const SLOT_ST = { '0': ['?', '未定義'], '1': ['', '空'], '2': ['!', '有東西'], '3': ['■', '有片'], '4': ['✕', '疊片'], '5': ['✕', '斜插'] };
+
+  function u1List(text, from) {
+    const s = text.slice(from);
+    // 至少 3 格才算 Slot Map，避免抓到前面 Port、狀態那種短清單
+    const m = s.match(/<L \[(\d+)\][^\n]*\n((?:\s*<U1 \[1\] \d+>[^\n]*\n?){3,})/);
+    return m ? [...m[2].matchAll(/<U1 \[1\] (\d+)>/g)].map(x => x[1]) : null;
+  }
+
+  function parseS3F17(e) {
+    const t = e.text, g = re => (t.match(re) || [])[1];
+    const r = { ev: e, carrier: g(/'([^']*)'>\s*\/\*\s*Name=CARRIERID/), action: g(/'(\w+)'>\s*\/\*\s*Name=CARRIERACTION/), ptn: g(/<U1 \[1\] (\d+)>\s*\/\*\s*Name=PTN/) };
+    const sm = t.indexOf("'SlotMap'");
+    if (sm >= 0) r.slotMap = u1List(t, sm);
+    r.count = g(/'SubstrateCount'>[^\n]*\n\s*<U\d \[1\] (\d+)>/);
+    const cm = t.indexOf("'CONTENTMAP'");
+    if (cm >= 0) {
+      const vals = [...t.slice(cm + 12).matchAll(/<A \[\d+\]\s*(?:'([^']*)')?\s*>/g)].map(x => x[1] || '');
+      r.content = [];
+      for (let i = 0; i + 1 < vals.length; i += 2) r.content.push([vals[i], vals[i + 1]]);
+    }
+    const ack = (S.tidIdx.get(e.tid) || []).find(x => x.src === 'SML' && x.tag === 'S3F18' && Math.abs(x.ts - e.ts) < 10000);
+    if (ack) { r.ack = (ack.text.match(/<U1 \[1\] (\d+)>/) || [])[1]; r.ackEv = ack; }
+    return r;
+  }
+
+  function smlCovered(ts) { return S.files.some(f => f.on && f.info.type === 'SML' && ts >= f.info.start - 60000 && ts <= f.info.end + 60000); }
+
+  function findScans(L) {
+    const boxes = new Set(L.cassettes);
+    const lo = L.first - 15 * MIN, hi = L.last + 5 * MIN;
+    const s3 = S.ev.filter(e => e.src === 'SML' && e.tag === 'S3F17' && e.ts >= lo && e.ts <= hi).map(parseS3F17)
+      .filter(x => x.action === 'ProceedWithCarrier' && boxes.has(x.carrier));
+    const out = [];
+    for (const first of s3.filter(x => !x.slotMap)) {
+      const second = s3.find(x => x.slotMap && x.carrier === first.carrier && x.ev.ts > first.ev.ts && x.ev.ts - first.ev.ts < 30 * MIN);
+      const end = second ? second.ev.ts : first.ev.ts + 10 * MIN;
+      const scanEv = S.ev.find(e => e.src === 'SML' && e.ceid === '87543' && e.ts >= first.ev.ts && e.ts <= end &&
+        (e.text.match(/<L \[3\][^\n]*\n\s*<U1 \[1\] (\d+)>/) || [])[1] === first.ptn);
+      const scan = scanEv ? { ev: scanEv, slots: u1List(scanEv.text, scanEv.text.indexOf('<L [3]') + 6) } : null;
+      const cmpEv = scanEv && S.ev.find(e => e.src === 'TRACE' && e.component === 'WS_WaferSlotCompare' && e.ts >= scanEv.ts - 1000 && e.ts <= end + 2000);
+      let cmp = null;
+      if (cmpEv) {
+        const t = cmpEv.text, g = re => (t.match(re) || [])[1];
+        cmp = { ev: cmpEv, ret: g(/執行後回傳:\s*(\S+)/), mes: g(/名稱: WaferSlot, 型態: STRING, 值: "(\d+)"/), msg: (g(/名稱: message, 型態: STRING, 內容: "([^"]*)/) || '').trim(),
+          byCount: g(/CheckSlotCount, 型態: BOOLEAN, 值: (\w+)/), byLoc: g(/CheckSlotLocation, 型態: BOOLEAN, 值: (\w+)/) };
+      }
+      out.push({ first, second, scan, cmp });
+    }
+    return out;
+  }
+
+  /* ---------- 每片詳細：片號、刻號 ----------
+     MES 片號清單：Trace GET_LOT_INFO / MVIN 的 out_WaferIDList
+     EAP 指定：第 2 次 S3F17 的 CONTENTMAP（每格的批號、片號）
+     機台回報：SML CEID 2 的 SubstrateInformation（SubstrateID、SlotNumber、ScribeID 刻號）
+     讀到的刻號：CMD REMOTE_COMMAND_SEND SubStrateReading（Parameter1 = 批號.Slot，Parameter3 = 讀到的刻號） */
+  function lotReads(L) {
+    return S.ev.filter(e => e.src === 'CMD' && e.tag === 'REMOTE_COMMAND_SEND' && (e.data || {}).EVENT === 'SubStrateReading' &&
+      String(e.data.Parameter1 || '').replace(/\.\d+$/, '') === L.lot)
+      .map(e => ({ slot: +String(e.data.Parameter1).split('.').pop(), id: e.data.Parameter3 || '', where: e.data.Parameter2 || '', ts: e.ts, ev: e }));
+  }
+  function lotSubstrates(L) {
+    const lo = L.first - 5 * MIN, hi = L.last + 5 * MIN;
+    return S.ev.filter(e => e.src === 'SML' && String(e.ceid) === '2' && e.ts >= lo && e.ts <= hi && e.text.includes("'CJ-" + L.lot + "'")).map(e => {
+      const g = k => (e.text.match(new RegExp("'" + k + "'>[^\\n]*\\n\\s*<\\w+ \\[\\d+\\]\\s*'?([^'>]*)'?>")) || [])[1] || '';
+      return { slot: +g('SlotNumber') || null, id: g('SubstrateID'), scribe: g('ScribeID'), ts: e.ts, ev: e };
+    });
+  }
+  function mesWaferList(L, ref) {
+    const lo = L.first - 20 * MIN, hi = (L.jobStart != null ? L.jobStart : L.last) + MIN;
+    const c = S.ev.filter(e => e.src === 'TRACE' && e.ts >= lo && e.ts <= hi && /out_WaferIDList, 型態: STRING, 內容: "[^"]+"/.test(e.text))
+      .map(e => ({ ev: e, ids: e.text.match(/out_WaferIDList, 型態: STRING, 內容: "([^"]+)"/)[1].split('|') }));
+    return c.reverse().find(x => ref.some(id => x.ids.includes(id))) || null;
+  }
+
+  function waferDetail(L, sc) {
+    const second = sc && sc.second, scan = sc && sc.scan;
+    const content = (second && second.content) || [];
+    const subs = lotSubstrates(L), reads = lotReads(L);
+    const ref = content.map(c => c[1]).filter(Boolean).concat(subs.map(s => s.id));
+    const mes = mesWaferList(L, ref);
+    const slots = (scan && scan.slots) || (second && second.slotMap) || [];
+    const n = Math.max(slots.length, ...subs.map(s => s.slot || 0), ...reads.map(r => r.slot || 0), 0);
+    if (!n) return '';
+    const rows = [];
+    let issues = 0;
+    for (let i = 1; i <= n; i++) {
+      const st = slots[i - 1], c = content[i - 1] || [], sub = subs.find(s => s.slot === i), rd = reads.find(r => r.slot === i);
+      if ((!st || st === '1') && !c[1] && !sub && !rd) continue;
+      const want = c[1] || '';
+      const chk = [];
+      if (st && st !== '1' && st !== '3') chk.push('掃片異常');
+      if (st === '3' && !want && second) chk.push('有片但沒有指定片號');
+      if (mes && want && !mes.ids.includes(want)) chk.push('不在 MES 清單');
+      if (sub && want && sub.id && sub.id !== want) chk.push('機台回報片號不同');
+      if (mes && rd && rd.id && !mes.ids.includes(rd.id) && mes.ids.some(x => /^[A-Z]{2}\d/.test(x))) chk.push('刻號不在 MES 清單');
+      issues += chk.length ? 1 : 0;
+      const s = st ? (SLOT_ST[st] || ['?', '代碼 ' + st]) : null;
+      const t = sub || rd;
+      rows.push('<tr><td class="num">' + i + '</td><td>' + (s ? esc(s[1]) : '<span class="muted">—</span>') + '</td>' +
+        '<td class="mono">' + esc(c[0] || '—') + '</td><td class="mono">' + esc(want || '—') + '</td>' +
+        '<td class="mono">' + (sub ? esc(sub.id || '—') : '<span class="muted">—</span>') + '</td>' +
+        '<td class="mono">' + (rd ? esc(rd.id) + ' <span class="muted small">' + esc(rd.where) + '</span>' : sub ? (sub.scribe ? esc(sub.scribe) : '<span class="muted">空白</span>') : '<span class="muted">—</span>') + '</td>' +
+        '<td class="time">' + (t ? '<button class="linkbtn" data-act="ctx" data-id="' + t.ev.id + '">' + fmt(t.ts, false).slice(-8) + '</button>' : '<span class="muted">—</span>') + '</td>' +
+        '<td>' + (chk.length ? flowBadge('missing', chk.join('、')) : (want && (mes || sub)) ? flowBadge('ok', '一致') : '<span class="muted small">沒有可比對的資料</span>') + '</td></tr>');
+    }
+    const link = (ev, label) => ev ? '<button class="linkbtn" data-act="ctx" data-id="' + ev.id + '">' + label + ' ' + fmt(ev.ts, false).slice(-8) + '</button>' : '';
+    const raws = sc ? [link(sc.first && sc.first.ev, '第 1 次 S3F17'), link(sc.first && sc.first.ackEv, 'S3F18'), link(scan && scan.ev, '掃片 CEID 87543'), link(sc.cmp && sc.cmp.ev, '片數比對'),
+      link(second && second.ev, '第 2 次 S3F17'), link(second && second.ackEv, 'S3F18')].filter(Boolean).join('　') : '';
+    return '<details class="scan-detail"' + (issues ? ' open' : '') + '><summary>展開每片詳細結果（片號、刻號）　<span class="muted">' + rows.length + ' 片' +
+      (issues ? '，<b style="color:var(--c-fail)">' + issues + ' 片有問題</b>' : sc ? '，全部一致' : '') + '</span></summary>' +
+      '<div class="tbl-wrap"><table class="mini"><thead><tr><th class="num">格</th><th>掃片</th><th>批號（EAP 指定）</th><th>片號（EAP 指定）</th><th>機台回報片號</th><th>刻號</th><th>時間</th><th>檢查</th></tr></thead><tbody>' + rows.join('') + '</tbody></table></div>' +
+      '<p class="muted small">EAP 指定：第 2 次 ProceedWithCarrier 的 CONTENTMAP。機台回報：每片完成時 CEID 2 的 SubstrateID。刻號：CEID 2 的 ScribeID（這台機台送空白），或 CMD SubStrateReading 讀到的刻號。' +
+      (mes ? 'MES 片號清單（' + link(mes.ev, 'Trace') + '）：' + esc(mes.ids.join(', ')) + '。' : '') + '</p>' +
+      (raws ? '<p class="small">原始訊息：' + raws + '</p>' : '') + '</details>';
+  }
+
+  function scanCard(L) {
+    const scans = findScans(L);
+    if (!scans.length) {
+      const has = smlCovered(L.mvin != null ? L.mvin : L.first);
+      return '<div class="flow"><div class="flow-head"><h3>開門掃片</h3></div><p class="muted small" style="margin:0">' +
+        (has ? '這段時間的 SML 裡找不到這個盒子的 ProceedWithCarrier（S3F17），可能在 log 開始前就上機了。'
+          : '沒有 SML 檔涵蓋這個批號的上機時間，查不到開門掃片結果（掃片結果在 SML 的 S6F11 CEID 87543）。') + '</p>' + waferDetail(L, null) + '</div>';
+    }
+    return scans.map(sc => {
+      const { first, second, scan, cmp } = sc;
+      const ackTxt = x => x && x.ack != null ? (x.ack === '0' ? 'ACK=0 接受' : 'ACK=' + x.ack + ' 被拒絕') : '沒有回覆紀錄';
+      const ackOk = x => x && x.ack === '0';
+      const slots = (scan && scan.slots) || (second && second.slotMap) || [];
+      const content = (second && second.content) || [];
+      const occ = slots.filter(v => v === '3').length;
+      const bad = slots.filter(v => v !== '1' && v !== '3').length;
+      const mismatch = scan && second && second.slotMap && scan.slots && scan.slots.join() !== second.slotMap.join();
+      const cmpOk = cmp && /^true$/i.test(cmp.ret);
+      const allOk = ackOk(first) && second && ackOk(second) && scan && !bad && (!cmp || cmpOk) && !mismatch;
+      const cells = slots.map((v, i) => {
+        const s = SLOT_ST[v] || ['?', '代碼 ' + v];
+        const c = content[i] || [];
+        return '<div class="slot s' + esc(v) + '" title="第 ' + (i + 1) + ' 格：' + s[1] + (c[1] ? '　' + c[0] + ' / ' + c[1] : '') + '">' +
+          '<span class="sn">' + (i + 1) + '</span><span class="sv">' + (s[0] ? s[0] + ' ' : '') + s[1] + '</span>' + (c[1] ? '<span class="sw mono">' + esc(c[1]) + '</span>' : '') + '</div>';
+      }).join('');
+      const step = (n, label, ev, detail, ok) => '<div class="scan-step"><span class="idx">' + n + '</span><b>' + label + '</b>' +
+        (ev ? '<button class="linkbtn mono" data-act="ctx" data-id="' + ev.id + '">' + fmt(ev.ts) + '</button>' : '<span class="muted">—</span>') +
+        '<span>' + (ok === true ? '<b class="fi">✓</b> ' : ok === false ? '<b class="fi" style="color:var(--c-fail)">✕</b> ' : '') + detail + '</span></div>';
+      return '<div class="flow"><div class="flow-head"><h3>開門掃片　<span class="muted">盒號 ' + esc(first.carrier) + '，Port ' + esc(first.ptn) + '</span></h3>' +
+        flowBadge(allOk ? 'ok' : 'missing', allOk ? '正常' : '有異常或資料不完整') + '</div>' +
+        step(1, '確認盒號（第 1 次 ProceedWithCarrier）', first.ev, esc(ackTxt(first)), ackOk(first)) +
+        step(2, '機台掃片（CEID 87543）', scan && scan.ev, scan ? esc(slots.length + ' 格，' + occ + ' 片有片' + (bad ? '，' + bad + ' 格異常（疊片／斜插等）' : '')) : '找不到掃片結果', scan ? !bad : false) +
+        step(3, 'EAP 和 MES 比對片數', cmp && cmp.ev, cmp ? esc((cmp.msg || ('回傳 ' + cmp.ret)) + (cmp.byLoc && !/^true$/i.test(cmp.byLoc) ? '（只比對片數，沒有比對位置）' : '')) :
+          '<span class="muted">沒有 Trace 紀錄</span>', cmp ? cmpOk : undefined) +
+        step(4, '確認 Slot Map（第 2 次 ProceedWithCarrier）', second && second.ev, second ? esc(ackTxt(second) + '，片數 ' + (second.count || '—') + (mismatch ? '，⚠ 和掃片結果不一致' : '')) : '找不到', second ? ackOk(second) && !mismatch : false) +
+        (cells ? '<div class="slots">' + cells + '</div>' : '') +
+        '<p class="muted small">格子內容來自掃片結果，片號來自第 2 次 ProceedWithCarrier 的 CONTENTMAP。點時間可到時間軸看原文。</p>' + waferDetail(L, sc) + '</div>';
+    }).join('');
+  }
+
+  /* ---------- 標準流程檢查 ----------
+     兩種流程都是從真實 log 整理出來的：
+     自動派工（E0185179，以 63TZPW 為例）：派工系統送 PRE_RUN_CHECK 開始
+     人工上機（E0174789，10/27 的 12 批都一樣）：RTD 不是 AUTO，盒子人工放上去，從 MVIN 開始
+     只比對 CMD log 裡帶有批號的紀錄（DEMAND_PROD、FOUP_REMOVE 等不帶批號，不列入） */
+  const FLOWS = {
+    auto: { label: '自動派工', steps: [
+      { k: 'PRE_RUN_CHECK', n: '派工檢查' },
+      { k: 'PRE_RUN_CHECK_RESULT', n: '檢查結果回覆' },
+      { k: 'MVIN', n: '進站' },
+      { k: 'COMPARE_SCENARIO', n: '情境比對' },
+      { k: 'ECS_COMPARE', n: '機台常數比對' },
+      { k: 'RMSI_COMPARE', n: 'Recipe 比對' },
+      { k: 'JOB_START', n: '作業開始' },
+      { k: 'JOB_END', n: '作業結束' },
+      { k: 'MVOUT', n: '出站' },
+      { k: 'TAKE_OUT_FOUP', n: '退盒' },
+    ] },
+    manual: { label: '人工上機', steps: [
+      { k: 'MVIN', n: '進站' },
+      { k: 'COMPARE_SCENARIO', n: '情境比對' },
+      { k: 'RMSI_COMPARE', n: 'Recipe 比對' },
+      { k: 'JOB_START', n: '作業開始' },
+      { k: 'JOB_END', n: '作業結束' },
+      { k: 'MVOUT', n: '出站' },
+      { k: 'CASSETTE_FUNCTION', n: '換盒' },
+      { k: 'WAFER_COUNT', n: '片數回報' },
+    ] },
+  };
+  const FLOW_ST = {
+    ok: { icon: '✓', label: '完成' },
+    fail: { icon: '!', label: '有失敗', color: 'var(--c-alarm)' },
+    missing: { icon: '✕', label: '缺少', color: 'var(--c-fail)' },
+    order: { icon: '↕', label: '順序不對', color: 'var(--c-error)' },
+    pending: { icon: '…', label: '還沒到' },
+    before: { icon: '–', label: 'log 未涵蓋' },
+    auto: { icon: '⇅', label: '天車' },
+    manual: { icon: '✋', label: '人工' },
+  };
+
+  function stepKey(e) {
+    if (e.tag === 'JOB_STATUS') { const s = e.data && e.data.JOB_STATUS; return s === 'JOB_START' || s === 'JOB_END' ? s : null; }
+    return e.tag;
+  }
+
+  function checkFlow(L) {
+    const evs = L.events.map(e => ({ e, k: stepKey(e) }));
+    // log 開始前就上機的批號看不到 PRE_RUN_CHECK，所以退盒、機台常數比對也算自動派工的特徵
+    const mode = evs.some(x => x.k === 'PRE_RUN_CHECK' || x.k === 'TAKE_OUT_FOUP' || x.k === 'ECS_COMPARE') ? 'auto' : 'manual';
+    const tpl = FLOWS[mode].steps;
+    const firstJob = evs.findIndex(x => x.k === 'JOB_START');
+    let cur = 0;
+    const steps = tpl.map(s => {
+      const idx = [];
+      evs.forEach((x, i) => { if (x.k === s.k) idx.push(i); });
+      let at = -1;
+      if (s.k === 'MVIN') {
+        // 重新上機時會有好幾次 MVIN：取作業開始前的最後一次
+        const c = idx.filter(i => i >= cur && (firstJob < 0 || i < firstJob));
+        at = c.length ? c[c.length - 1] : idx.find(i => i >= cur) ?? -1;
+      } else at = idx.find(i => i >= cur) ?? -1;
+      const failed = idx.some(i => evs[i].e.cat === 'fail');
+      const r = { k: s.k, n: s.n, count: idx.length, failed, ev: at >= 0 ? evs[at].e : (idx.length ? evs[idx[0]].e : null) };
+      if (at >= 0) { r.st = failed ? 'fail' : 'ok'; cur = at; }
+      else r.st = idx.length ? 'order' : 'unk';
+      return r;
+    });
+    // 沒找到的步驟：後面還有完成的 → 缺少；第一個完成步驟之前 → log 未涵蓋；後面都沒有 → 還沒到
+    const firstOk = steps.findIndex(s => s.st === 'ok' || s.st === 'fail');
+    let lastOk = -1;
+    steps.forEach((s, i) => { if (s.st === 'ok' || s.st === 'fail') lastOk = i; });
+    steps.forEach((s, i) => {
+      if (s.st !== 'unk') return;
+      s.st = i < firstOk ? 'before' : i < lastOk ? 'missing' : 'pending';
+    });
+    let prev = null;
+    for (const s of steps) {
+      if ((s.st === 'ok' || s.st === 'fail') && s.ev) { s.gap = prev != null ? s.ev.ts - prev : null; prev = s.ev.ts; }
+    }
+    const n = st => steps.filter(s => s.st === st).length;
+    const retries = Math.max(0, evs.filter(x => x.k === 'MVIN').length - 1);
+    const runFail = evs.filter(x => x.k === 'RUN_FAIL').length;
+    const bad = n('missing') + n('order') + n('fail');
+    let verdict, vst;
+    if (bad) { vst = n('missing') ? 'missing' : n('order') ? 'order' : 'fail';
+      verdict = [n('missing') && '缺 ' + n('missing') + ' 步', n('order') && n('order') + ' 步順序不對', n('fail') && n('fail') + ' 步有失敗'].filter(Boolean).join('、'); }
+    else if (n('before')) { vst = 'before'; verdict = '只有後半段'; }
+    else if (n('pending')) { vst = 'pending'; verdict = '進行中或 log 結束'; }
+    else { vst = 'ok'; verdict = '完整'; }
+    return { mode, label: FLOWS[mode].label, steps, retries, runFail, verdict, vst, bad };
+  }
+
+  function flowBadge(st, text) {
+    const s = FLOW_ST[st];
+    return '<span class="badge flow-' + st + '"><b class="fi"' + (s.color ? ' style="color:' + s.color + '"' : '') + '>' + s.icon + '</b>' + esc(text || s.label) + '</span>';
+  }
+
+  function flowCard(L) {
+    const F = L.flow;
+    const boxes = F.steps.map((s, i) => {
+      const s2 = FLOW_ST[s.st];
+      const clickable = s.ev ? ' click" data-act="ctx" data-id="' + s.ev.id : '';
+      return (i ? '<span class="flow-arrow" aria-hidden="true">→</span>' : '') +
+        '<div class="flow-step st-' + s.st + clickable + '"' + (s2.color ? ' style="--st:' + s2.color + '"' : '') + ' title="' + esc(s.k) + (s.count > 1 ? '（出現 ' + s.count + ' 次）' : '') + '">' +
+        '<div class="flow-n"><span class="idx">' + (i + 1) + '</span>' + esc(s.n) + '</div>' +
+        '<div class="flow-k mono">' + esc(s.k) + '</div>' +
+        '<div class="flow-t">' + ((s.st === 'ok' || s.st === 'fail') ? fmt(s.ev.ts, false).slice(-8) + (s.gap != null ? '<span class="muted">　+' + fmtDur(s.gap) + '</span>' : '') :
+          s.st === 'order' ? '出現在 ' + fmt(s.ev.ts, false).slice(-8) : '—') + '</div>' +
+        '<div class="flow-s"><b class="fi"' + (s2.color ? ' style="color:' + s2.color + '"' : '') + '>' + s2.icon + '</b>' + s2.label + '</div></div>';
+    }).join('');
+    const notes = [];
+    if (F.retries) notes.push('進站 ' + (F.retries + 1) + ' 次（' + (F.runFail ? '有 ' + F.runFail + ' 筆 RUN_FAIL，' : '') + '中斷後重新上機），比對的是最後一次');
+    if (F.steps.some(s => s.st === 'before')) notes.push('這個批號在 log 開始前就已經在處理，前面的步驟看不到');
+    if (F.steps.some(s => s.st === 'pending')) notes.push('後面的步驟還沒出現：可能還在作業，或 log 在這之前就結束了');
+    return '<div class="flow"><div class="flow-head"><h3>流程檢查　<span class="muted">依「' + esc(F.label) + '」標準流程比對</span></h3>' + flowBadge(F.vst, F.verdict) + '</div>' +
+      '<div class="flow-steps">' + boxes + '</div>' +
+      (notes.length ? '<ul class="flow-notes">' + notes.map(t => '<li>' + esc(t) + '</li>').join('') + '</ul>' : '') +
+      '<p class="muted small">點有時間的步驟可到時間軸看前後 30 秒。只比對帶批號的 CMD 紀錄，要貨（DEMAND_PROD）和盒子移走（FOUP_REMOVE）不帶批號，不在這裡檢查。</p></div>';
+  }
+
+  // 盒號（CASSETTEID）：每個盒子經手過哪些批次、有幾筆紀錄
+  function buildBoxes(ev) {
+    const m = new Map();
+    for (const e of ev) {
+      if (!e.cassette) continue;
+      let B = m.get(e.cassette);
+      if (!B) { B = { box: e.cassette, n: 0, lots: new Set(), ports: new Set(), fails: 0, first: e.ts, last: e.ts }; m.set(e.cassette, B); }
+      B.n++;
+      B.last = e.ts;
+      if (e.lot) B.lots.add(e.lot);
+      if (e.port) B.ports.add(e.port);
+      if (e.cat === 'fail') B.fails++;
+    }
+    return m;
+  }
+
+  function normTitle(s) {
+    return String(s)
+      .replace(/TID[=:]\s*\d+/g, 'TID=#')
+      .replace(/\(還有\d+個/g, '(還有#個')
+      .replace(/\b(?=[0-9A-Z_]*\d)[0-9A-Z]{14,}\b/g, '#')
+      .slice(0, 260);
+  }
+
+  function buildGroups(ev) {
+    const m = new Map();
+    for (const e of ev) {
+      if (!e.cat) continue;
+      const title = normTitle(e.title);
+      const key = e.cat + '|' + e.src + '|' + e.tag + '|' + title;
+      e._g = key;
+      let g = m.get(key);
+      if (!g) { g = { key, cat: e.cat, src: e.src, tag: e.tag, title, items: [] }; m.set(key, g); }
+      g.items.push(e);
+    }
+    return [...m.values()].sort((a, b) => b.items.length - a.items.length || CAT_ORDER.indexOf(a.cat) - CAT_ORDER.indexOf(b.cat));
+  }
+
+  function buildScenarios(ev) {
+    const m = new Map();
+    const get = tag => { let s = m.get(tag); if (!s) { s = { tag, durs: [], maxEv: null, timeout: 0, warn: 0, error: 0 }; m.set(tag, s); } return s; };
+    for (const e of ev) {
+      if (e.src !== 'TRACE') continue;
+      if (e.dur != null) {
+        const s = get(e.tag);
+        s.durs.push(e.dur);
+        if (!s.maxEv || e.dur > s.maxEv.dur) s.maxEv = e;
+      }
+      if (e.cat === 'timeout' || e.cat === 'warn' || e.cat === 'error') get(e.tag)[e.cat]++;
+    }
+    const out = [...m.values()];
+    for (const s of out) {
+      const d = s.durs.slice().sort((a, b) => a - b);
+      s.n = d.length;
+      s.avg = d.length ? Math.round(d.reduce((a, b) => a + b, 0) / d.length) : null;
+      s.p95 = d.length ? d[Math.min(d.length - 1, Math.ceil(d.length * 0.95) - 1)] : null;
+      s.max = d.length ? d[d.length - 1] : null;
+    }
+    return out;
+  }
+
+  /* ================= 繪製：分頁切換 ================= */
+
+  function render() {
+    document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === S.tab));
+    const v = $('#view');
+    if (!S.files.length) { v.innerHTML = ''; return; }
+    if (S.tab === 'overview') v.innerHTML = viewOverview();
+    else if (S.tab === 'anomaly') v.innerHTML = viewAnomaly();
+    else if (S.tab === 'lots') v.innerHTML = viewLots();
+    else if (S.tab === 'timeline') { v.innerHTML = viewTimelineShell(); renderTimelineResults(); }
+    else if (S.tab === 'scenario') v.innerHTML = viewScenario();
+    else if (S.tab === 'transfer') v.innerHTML = viewTransfer();
+    if (S.tab === 'overview') drawOverviewCharts();
+  }
+
+  /* ================= 總覽 ================= */
+
+  function viewOverview() {
+    const cnt = {};
+    for (const e of S.ev) if (e.cat) cnt[e.cat] = (cnt[e.cat] || 0) + 1;
+    const tiles = ['<div class="tile static"><div class="k">事件總數</div><div class="v">' + num(S.ev.length) + '</div></div>']
+      .concat(CAT_ORDER.map(c => '<button class="tile" data-act="tlcat" data-cat="' + c + '"><div class="k"><i class="dot" style="background:' +
+        CATS[c].color + '"></i>' + CATS[c].label + '</div><div class="v">' + num(cnt[c] || 0) + '</div></button>'));
+
+    const days = [...new Set(S.ev.map(e => fmtDay(e.ts)))];
+    const dayOpts = '<option value="">全部日期</option>' + days.map(d => '<option' + (d === S.chartDay ? ' selected' : '') + '>' + d + '</option>').join('');
+
+    const files = S.files.map((f, i) => {
+      const I = f.info;
+      const an = f.events.reduce((n, e) => n + (e.cat ? 1 : 0), 0);
+      return '<tr class="' + (f.on ? '' : 'off') + '">' +
+        '<td><input type="checkbox" data-file="' + i + '"' + (f.on ? ' checked' : '') + (I.type ? '' : ' disabled') + ' aria-label="納入分析"></td>' +
+        '<td class="mono wrap" title="' + esc(I.path) + '">' + esc(I.name) + '</td>' +
+        '<td>' + (I.type ? srcTag(I.type) : '<span class="muted">無法辨識</span>') + '</td>' +
+        '<td>' + I.encoding + '</td>' +
+        '<td class="time">' + fmtRange(I.start, I.end) + '</td>' +
+        '<td class="num">' + num(I.lines) + '</td><td class="num">' + num(I.events) + '</td><td class="num">' + num(an) + '</td>' +
+        '<td class="mono">' + esc(I.eqps.join(', ') || '—') + '</td>' +
+        '<td class="num">' + fmtSize(I.size) + '</td></tr>';
+    }).join('');
+
+    return '<div class="tiles">' + tiles.join('') + '</div>' +
+      '<div class="card"><div class="card-head"><div><h2>異常隨時間分布</h2>' +
+      '<p class="desc">點一根長條，可到時間軸看那段時間的異常明細。</p></div>' +
+      '<div class="chart-controls"><label for="chartDay">日期</label><select id="chartDay">' + dayOpts + '</select></div></div>' +
+      '<div class="legend" id="trendLegend"></div><div class="chart" id="trend"></div></div>' +
+      '<div class="card"><h2>各類 log 涵蓋時段</h2>' +
+      '<p class="desc">三種 log 只有在時間重疊的時段才能互相對照（例如 CMD 的警報對到 SML 的 S5F1）。</p>' +
+      '<div class="chart" id="cover"></div><div id="overlap"></div></div>' +
+      '<div class="card"><h2>已載入的檔案</h2><p class="desc">取消勾選可把該檔案排除在所有分析之外。</p>' +
+      '<div class="tbl-wrap"><table><thead><tr><th>納入</th><th>檔名</th><th>類型</th><th>編碼</th><th>時間範圍</th>' +
+      '<th class="num">行數</th><th class="num">事件</th><th class="num">異常</th><th>機台</th><th class="num">大小</th></tr></thead>' +
+      '<tbody>' + files + '</tbody></table></div></div>';
+  }
+
+  function niceMax(v) {
+    if (v <= 0) return 4;
+    const raw = v / 4, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    const step = [1, 2, 2.5, 5, 10].find(m => m * mag >= raw) * mag;
+    return { top: step * 4, step };
+  }
+
+  function timeTicks(min, max, maxN) {
+    const steps = [MIN, 5 * MIN, 10 * MIN, 15 * MIN, 30 * MIN, HOUR, 2 * HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, DAY, 2 * DAY, 7 * DAY];
+    const step = steps.find(s => (max - min) / s <= maxN) || steps[steps.length - 1];
+    const out = [];
+    for (let t = alignLocal(min, step) + (alignLocal(min, step) < min ? step : 0); t <= max; t += step) out.push(t);
+    return { ticks: out, step };
+  }
+  function tickLabel(t, step, prev) {
+    if (step >= DAY) return fmtMD(t);
+    if (prev == null || fmtDay(prev) !== fmtDay(t)) return fmtMD(t) + ' ' + fmtHM(t);
+    return fmtHM(t);
+  }
+
+  function barPath(x, y, w, h, r) {
+    r = Math.max(0, Math.min(r, w / 2, h));
+    if (!r) return 'M' + x + ',' + y + 'h' + w + 'v' + h + 'h' + (-w) + 'z';
+    return 'M' + x + ',' + (y + h) + 'V' + (y + r) + 'Q' + x + ',' + y + ' ' + (x + r) + ',' + y + 'H' + (x + w - r) +
+      'Q' + (x + w) + ',' + y + ' ' + (x + w) + ',' + (y + r) + 'V' + (y + h) + 'Z';
+  }
+
+  function drawOverviewCharts() { drawTrend(); drawCoverage(); }
+
+  function drawTrend() {
+    const el = $('#trend'); if (!el) return;
+    const scope = S.chartDay ? S.ev.filter(e => fmtDay(e.ts) === S.chartDay) : S.ev;
+    if (!scope.length) { el.innerHTML = '<div class="empty">沒有資料</div>'; $('#trendLegend').innerHTML = ''; return; }
+    const min = scope[0].ts, max = scope[scope.length - 1].ts;
+    const span = Math.max(max - min, MIN);
+    let bucket = span <= 3 * HOUR ? 5 * MIN : span <= 26 * HOUR ? 30 * MIN : span <= 8 * DAY ? HOUR : 6 * HOUR;
+    let start = alignLocal(min, bucket);
+    let n = Math.floor((max - start) / bucket) + 1;
+    while (n > 400) { bucket *= 2; start = alignLocal(min, bucket); n = Math.floor((max - start) / bucket) + 1; }
+    const counts = Array.from({ length: n }, () => SERIES.map(() => 0));
+    const totals = SERIES.map(() => 0);
+    for (const e of scope) {
+      if (!e.cat) continue;
+      const si = SERIES.findIndex(s => s.cats.includes(e.cat));
+      const bi = Math.floor((e.ts - start) / bucket);
+      if (si >= 0 && bi >= 0 && bi < n) { counts[bi][si]++; totals[si]++; }
+    }
+    S._trend = { counts, start, bucket, n };
+
+    $('#trendLegend').innerHTML = SERIES.map((s, i) => '<span><i class="dot" style="background:' + s.color + '"></i>' + s.label + ' <b>' + num(totals[i]) + '</b></span>').join('') +
+      '<span class="muted">每根長條 = ' + fmtDur(bucket).replace(' 0 秒', '').replace(' 0 分', '') + '</span>';
+
+    const W = Math.max(480, el.clientWidth || 900), H = 230;
+    const m = { l: 40, r: 10, t: 10, b: 30 };
+    const pw = W - m.l - m.r, ph = H - m.t - m.b;
+    const maxStack = Math.max(0, ...counts.map(c => c.reduce((a, b) => a + b, 0)));
+    const nm = niceMax(maxStack);
+    const top = maxStack ? nm.top : 4, ystep = maxStack ? nm.step : 1;
+    const y = v => m.t + ph - (v / top) * ph;
+    const bw = pw / n, barW = Math.max(1, Math.min(28, bw * 0.72));
+    let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="異常隨時間分布長條圖">';
+    for (let v = 0; v <= top + 1e-9; v += ystep) {
+      svg += '<line class="' + (v === 0 ? 'baseline' : 'gridline') + '" x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y(v) + '" y2="' + y(v) + '"/>' +
+        '<text x="' + (m.l - 6) + '" y="' + (y(v) + 4) + '" text-anchor="end">' + num(Math.round(v)) + '</text>';
+    }
+    counts.forEach((c, i) => {
+      const x = m.l + i * bw + (bw - barW) / 2;
+      let acc = 0;
+      const lastSeg = c.reduce((li, v, si) => (v ? si : li), -1);
+      c.forEach((v, si) => {
+        if (!v) return;
+        const y0 = y(acc), y1 = y(acc + v);
+        acc += v;
+        const d = si === lastSeg && barW >= 6 ? barPath(x, y1, barW, y0 - y1, 4) : 'M' + x + ',' + y1 + 'h' + barW + 'V' + y0 + 'h' + (-barW) + 'z';
+        svg += '<path class="seg" d="' + d + '" fill="' + SERIES[si].color + '"/>';
+      });
+    });
+    const tt = timeTicks(start, start + n * bucket, Math.max(2, Math.floor(pw / 95)));
+    let prev = null;
+    for (const t of tt.ticks) {
+      const x = m.l + ((t - start) / bucket) * bw;
+      if (x < m.l - 1 || x > W - m.r + 1) continue;
+      svg += '<line class="gridline" x1="' + x + '" x2="' + x + '" y1="' + (m.t + ph) + '" y2="' + (m.t + ph + 4) + '"/>' +
+        '<text x="' + x + '" y="' + (H - 8) + '" text-anchor="middle">' + tickLabel(t, tt.step, prev) + '</text>';
+      prev = t;
+    }
+    for (let i = 0; i < n; i++) svg += '<rect class="hit" data-i="' + i + '" x="' + (m.l + i * bw) + '" y="' + m.t + '" width="' + bw + '" height="' + ph + '"/>';
+    svg += '</svg>';
+    el.innerHTML = maxStack ? svg : '<div class="empty">這個範圍沒有異常事件</div>';
+  }
+
+  function unionIntervals(list) {
+    const s = list.slice().sort((a, b) => a[0] - b[0]);
+    const out = [];
+    for (const iv of s) { const l = out[out.length - 1]; if (l && iv[0] <= l[1]) l[1] = Math.max(l[1], iv[1]); else out.push(iv.slice()); }
+    return out;
+  }
+  function intersect(a, b) {
+    const out = []; let i = 0, j = 0;
+    while (i < a.length && j < b.length) {
+      const lo = Math.max(a[i][0], b[j][0]), hi = Math.min(a[i][1], b[j][1]);
+      if (lo <= hi) out.push([lo, hi]);
+      if (a[i][1] < b[j][1]) i++; else j++;
+    }
+    return out;
+  }
+
+  function drawCoverage() {
+    const el = $('#cover'); if (!el) return;
+    const files = S.files.filter(f => f.on && f.info.type && f.info.start != null);
+    if (!files.length) { el.innerHTML = '<div class="empty">沒有資料</div>'; $('#overlap').innerHTML = ''; return; }
+    const types = ['CMD', 'SML', 'TRACE'].filter(t => files.some(f => f.info.type === t));
+    const min = Math.min(...files.map(f => f.info.start)), max = Math.max(...files.map(f => f.info.end));
+    const per = {};
+    types.forEach(t => { per[t] = unionIntervals(files.filter(f => f.info.type === t).map(f => [f.info.start, f.info.end])); });
+    let ov = types.length >= 2 ? per[types[0]] : [];
+    for (const t of types.slice(1)) ov = intersect(ov, per[t]);
+
+    const W = Math.max(480, el.clientWidth || 900), rowH = 26;
+    const m = { l: 64, r: 10, t: 6, b: 30 };
+    const H = m.t + types.length * rowH + m.b, pw = W - m.l - m.r;
+    const span = Math.max(max - min, MIN);
+    const x = t => m.l + ((t - min) / span) * pw;
+    let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="各類 log 涵蓋時段">';
+    ov.forEach(iv => { svg += '<rect class="overlap" x="' + x(iv[0]) + '" y="' + m.t + '" width="' + Math.max(3, x(iv[1]) - x(iv[0])) + '" height="' + types.length * rowH + '"/>'; });
+    types.forEach((t, r) => {
+      const yy = m.t + r * rowH;
+      svg += '<text x="' + (m.l - 8) + '" y="' + (yy + rowH / 2 + 4) + '" text-anchor="end">' + SRC_LABEL[t] + '</text>';
+      svg += '<line class="gridline" x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + (yy + rowH / 2) + '" y2="' + (yy + rowH / 2) + '"/>';
+      files.filter(f => f.info.type === t).forEach(f => {
+        const x0 = x(f.info.start), w = Math.max(3, x(f.info.end) - x0);
+        svg += '<rect class="cover" x="' + x0 + '" y="' + (yy + 6) + '" width="' + w + '" height="' + (rowH - 12) + '" rx="3"><title>' +
+          esc(f.info.name + '　' + fmtRange(f.info.start, f.info.end)) + '</title></rect>';
+      });
+    });
+    svg += '<line class="baseline" x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + (H - m.b) + '" y2="' + (H - m.b) + '"/>';
+    const tt = timeTicks(min, max, Math.max(2, Math.floor(pw / 95)));
+    let prev = null;
+    for (const t of tt.ticks) {
+      svg += '<text x="' + x(t) + '" y="' + (H - 10) + '" text-anchor="middle">' + tickLabel(t, tt.step, prev) + '</text>';
+      prev = t;
+    }
+    svg += '</svg>';
+    el.innerHTML = svg;
+
+    let msg;
+    if (types.length < 2) msg = '目前只載入一種 log，無法交叉對照。';
+    else if (!ov.length) msg = '<b>' + types.map(t => SRC_LABEL[t]).join('、') + '</b> 沒有任何時間重疊的時段，無法交叉對照。';
+    else msg = '<b>' + types.map(t => SRC_LABEL[t]).join('、') + '</b> 都有資料的時段（圖中淡藍底）：' +
+      ov.map(iv => '<button class="linkbtn" data-act="range" data-from="' + iv[0] + '" data-to="' + iv[1] + '">' + fmtRange(iv[0], iv[1]) + '</button>').join('、') +
+      '　點時段可在時間軸查看。';
+    $('#overlap').innerHTML = '<div class="callout">' + msg + '</div>';
+  }
+
+  /* ================= 異常彙整 ================= */
+
+  /* 異常對應到批號：
+     1. 紀錄本身帶批號 2. 內容提到批號或盒號 3. 同機台同時段只有一批 4. 同時段多批時依 Port，再不行取最晚開始的一批（推算） */
+  function attributeAnoms() {
+    const map = new Map();
+    const lots = S.lots.filter(L => L.lot !== 'DUMMY').map(L => ({ L, re: wordRe(L.lot), boxes: [...L.cassettes], lo: L.first - 2 * MIN, hi: L.last + 2 * MIN }));
+    const byName = new Map(lots.map(x => [x.L.lot, x]));
+    for (const g of S.groups) for (const e of g.items) {
+      let hit = null, how = '';
+      if (e.lot && byName.has(e.lot)) { hit = byName.get(e.lot); how = '紀錄帶批號'; }
+      if (!hit) {
+        const near = lots.filter(x => e.ts >= x.lo - 30 * MIN && e.ts <= x.hi + 30 * MIN);
+        hit = near.find(x => x.re.test(e.text) || x.boxes.some(b => e.text.includes(b)));
+        if (hit) how = '內容提到批號或盒號';
+      }
+      if (!hit) {
+        const c = lots.filter(x => e.ts >= x.lo && e.ts <= x.hi && (!e.eqp || !x.L.eqps.size || x.L.eqps.has(e.eqp)));
+        if (c.length === 1) { hit = c[0]; how = '同時段機台上只有這一批'; }
+        else if (c.length > 1) {
+          hit = (e.port && c.find(x => x.L.ports.has(String(e.port)))) || c.slice().sort((a, b) => b.L.first - a.L.first)[0];
+          how = '同時段有多批，依 Port／時間推算';
+        }
+      }
+      if (hit) map.set(e.id, { lot: hit.L.lot, box: e.cassette && hit.boxes.includes(e.cassette) ? e.cassette : hit.boxes[0] || '', how });
+    }
+    return map;
+  }
+
+  function viewAnomalyBy(groups) {
+    const by = S.anom.by, A = S.anomLot || new Map();
+    const buckets = new Map();
+    for (const g of groups) for (const e of g.items) {
+      const a = A.get(e.id);
+      const key = a ? (by === 'box' ? a.box || '（沒有盒號）' : a.lot) : '__none';
+      let b = buckets.get(key);
+      if (!b) { b = { key, items: [], lots: new Set(), boxes: new Set(), how: {} }; buckets.set(key, b); }
+      b.items.push(e);
+      if (a) { b.lots.add(a.lot); if (a.box) b.boxes.add(a.box); b.how[a.how] = (b.how[a.how] || 0) + 1; }
+    }
+    const list = [...buckets.values()].sort((x, y) => (x.key === '__none') - (y.key === '__none') || x.items[0].ts - y.items[0].ts);
+    const lotOf = n => S.lots.find(L => L.lot === n);
+    const rows = list.map(b => {
+      b.items.sort((x, y) => x.ts - y.ts);
+      const none = b.key === '__none', open = S.anom.openLot === b.key;
+      const cnt = {}; b.items.forEach(e => { cnt[e.cat] = (cnt[e.cat] || 0) + 1; });
+      const lotsTxt = [...b.lots], eqps = new Set(); lotsTxt.forEach(n => { const L = lotOf(n); if (L) L.eqps.forEach(x => eqps.add(x)); });
+      if (!eqps.size) b.items.forEach(e => { if (e.eqp) eqps.add(e.eqp); });
+      const name = none ? '<span class="muted">對不到批號（機台閒置、背景作業等）</span>' : '<b class="mono">' + esc(b.key) + '</b>';
+      const other = none ? '' : esc(by === 'box' ? lotsTxt.join(', ') : [...b.boxes].join(', '));
+      let html = '<tr class="click' + (open ? ' open' : '') + '" data-act="anomlot" data-key="' + esc(b.key) + '"><td class="nowrap">' + name + '</td><td class="mono">' + other + '</td>' +
+        '<td class="mono">' + esc([...eqps].join(', ')) + '</td><td class="time">' + fmt(b.items[0].ts, false) + ' ～ ' + (fmtDay(b.items[0].ts) === fmtDay(b.items[b.items.length - 1].ts) ? fmt(b.items[b.items.length - 1].ts, false).slice(-8) : fmt(b.items[b.items.length - 1].ts, false)) + '</td>' +
+        '<td class="nowrap">' + CAT_ORDER.filter(c => cnt[c]).map(c => catBadge(c).replace(CATS[c].label, CATS[c].label + ' ' + cnt[c])).join(' ') + '</td><td class="num"><b>' + num(b.items.length) + '</b></td></tr>';
+      if (open) {
+        const subs = new Map();
+        b.items.forEach(e => { let s = subs.get(e._g); if (!s) { s = { key: e._g, e0: e, items: [] }; subs.set(e._g, s); } s.items.push(e); });
+        const sl = [...subs.values()].sort((x, y) => CAT_ORDER.indexOf(x.e0.cat) - CAT_ORDER.indexOf(y.e0.cat) || y.items.length - x.items.length);
+        const subRows = sl.map(s => {
+          const so = S.anom.openSub === s.key;
+          let h = '<tr class="click' + (so ? ' open' : '') + '" data-act="anomsub" data-key="' + esc(s.key) + '"><td>' + catBadge(s.e0.cat) + '</td><td>' + srcTag(s.e0.src) + '</td><td class="mono">' + esc(s.e0.tag) + '</td>' +
+            '<td class="wrap">' + esc(normTitle(s.e0.title)) + '</td><td class="num"><b>' + s.items.length + '</b></td><td class="time">' + fmt(s.items[0].ts, false).slice(-8) + '</td></tr>';
+          if (so) h += '<tr class="detail"><td colspan="6"><div class="related"><table><tbody>' + s.items.slice(0, 200).map(e => '<tr class="click" data-act="ctx" data-id="' + e.id + '"><td class="time">' + fmt(e.ts) + '</td>' +
+            '<td class="wrap">' + esc(e.title) + '</td><td class="muted small">' + esc((A.get(e.id) || {}).how || '') + '</td></tr>').join('') + '</tbody></table></div></td></tr>';
+          return h;
+        }).join('');
+        const how = Object.entries(b.how).map(([k, v]) => k + ' ' + v + ' 筆').join('，');
+        html += '<tr class="detail"><td colspan="6"><div class="detail-actions" style="margin:0 0 8px">' +
+          (!none && by === 'lot' ? '<button class="btn small" data-act="openlot" data-lot="' + esc(b.key) + '">打開批號 ' + esc(b.key) + ' 的處理過程</button>' : '') +
+          (!none && by === 'box' ? '<button class="btn small" data-act="lottl" data-lot="' + esc(b.key) + '">盒號 ' + esc(b.key) + ' 的所有紀錄</button>' : '') +
+          (how ? '<span class="muted small">對應方式：' + esc(how) + '</span>' : '') + '</div>' +
+          '<table class="mini"><thead><tr><th>分類</th><th>來源</th><th>標籤</th><th>內容（點一列看每一次）</th><th class="num">次數</th><th>首次</th></tr></thead><tbody>' + subRows + '</tbody></table></td></tr>';
+      }
+      return html;
+    }).join('');
+    return '<div class="tbl-wrap"><table><thead><tr><th>' + (by === 'box' ? '盒號' : '批號') + '</th><th>' + (by === 'box' ? '批號' : '盒號') + '</th><th>機台</th><th>時間</th><th>異常</th><th class="num">合計</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+      '<p class="muted small">大部分異常（例如 Trace 的 ERROR、機台警報）本身不帶批號，是依「內容提到批號或盒號」或「同機台同時段的批號」對應的；同時段有多批時是推算的，展開後每一筆都會寫出對應方式。</p>';
+  }
+
+  function viewAnomaly() {
+    const by = {};
+    S.groups.forEach(g => { by[g.cat] = (by[g.cat] || 0) + g.items.length; });
+    const total = S.groups.reduce((n, g) => n + g.items.length, 0);
+    const chips = '<button class="chip' + (S.anom.cat ? '' : ' on') + '" data-act="anomcat" data-cat="">全部 ' + num(total) + '</button>' +
+      CAT_ORDER.filter(c => by[c]).map(c => '<button class="chip' + (S.anom.cat === c ? ' on' : '') + '" data-act="anomcat" data-cat="' + c + '"><i class="dot" style="background:' +
+        CATS[c].color + '"></i>' + CATS[c].label + ' ' + num(by[c]) + '</button>').join('');
+    const groups = S.groups.filter(g => !S.anom.cat || g.cat === S.anom.cat);
+    const rows = groups.map(g => {
+      const open = S.anom.open === g.key;
+      const first = g.items[0].ts, last = g.items[g.items.length - 1].ts;
+      let html = '<tr class="click' + (open ? ' open' : '') + '" data-act="anomrow" data-key="' + esc(g.key) + '">' +
+        '<td>' + catBadge(g.cat) + '</td><td>' + srcTag(g.src) + '</td><td class="mono">' + esc(g.tag) + '</td>' +
+        '<td class="wrap">' + esc(g.title) + '</td><td class="num"><b>' + num(g.items.length) + '</b></td>' +
+        '<td class="time">' + fmt(first, false) + '</td><td class="time">' + fmt(last, false) + '</td></tr>';
+      if (open) {
+        const list = g.items.slice(0, 300).map(e => '<tr><td class="time">' + fmt(e.ts) + '</td><td class="mono">' + esc(e.file) + ':' + e.line + '</td>' +
+          '<td class="wrap">' + esc(e.title) + '</td><td><button class="linkbtn" data-act="ctx" data-id="' + e.id + '">看前後 30 秒</button></td></tr>').join('');
+        html += '<tr class="detail"><td colspan="7"><div class="detail-actions" style="margin:0 0 8px">' +
+          '<button class="btn small" data-act="grouptl" data-key="' + esc(g.key) + '">在時間軸列出這 ' + g.items.length + ' 筆</button></div>' +
+          '<div class="related"><table><tbody>' + list + '</tbody></table>' +
+          (g.items.length > 300 ? '<p class="muted">只列出前 300 筆</p>' : '') + '</div></td></tr>';
+      }
+      return html;
+    }).join('');
+    const seg = '<div class="seg">' + [['lot', '依批號'], ['box', '依盒號'], ['type', '依異常內容']].map(([k, v]) =>
+      '<button class="btn small' + (S.anom.by === k ? ' on' : '') + '" data-act="anomby" data-by="' + k + '">' + v + '</button>').join('') + '</div>';
+    const desc = S.anom.by === 'type' ? '相同類型、來源與內容的異常合併成一列（TID 等流水號已忽略），依次數排序。點一列可展開每一次發生的時間。'
+      : '每個' + (S.anom.by === 'box' ? '盒號' : '批號') + '一列，依時間排序；點一列展開這批的異常（相同內容合併計次），再點一項看每一次，點那一筆會在右側打開詳細內容。';
+    const body = !groups.length ? '<div class="empty">沒有異常事件</div>' : S.anom.by !== 'type' ? viewAnomalyBy(groups) :
+      '<div class="tbl-wrap"><table><thead><tr><th>分類</th><th>來源</th><th>標籤</th><th>內容</th><th class="num">次數</th><th>首次</th><th>最後</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+    const gi = ((S.gb || {}).issues || []).length;
+    const gbBanner = gi ? '<div class="flow"><div class="flow-head"><h3 style="color:var(--c-fail)">⚠ GB 變數檢查發現 ' + gi + ' 個問題（上一批的批號沒清掉或和 CMD 不一致）</h3>' +
+      '<button class="btn small" data-act="gocheck">查看</button></div></div>' : '';
+    return gbBanner + '<div class="card"><div class="card-head"><h2>異常彙整</h2>' + seg + '</div><p class="desc">' + desc + '</p>' +
+      '<div class="filters"><span class="chips">' + chips + '</span></div>' + body + '</div>';
+  }
+
+  /* ================= 批號頁：精簡步驟、晶圓進度 ================= */
+
+  const STEP_NAME = {
+    PRE_RUN_CHECK: '開機前檢查（派工系統要求）', PRE_RUN_CHECK_RESULT: '回覆檢查結果', COMPARE_SCENARIO: '作業情境比對', LIMITTABLE_CHECK: '限制表檢查',
+    ECS_COMPARE: '機台常數比對', SMART_RECIPE: '自動選 Recipe', RMSI_COMPARE: 'Recipe 比對', RMSII_COMPARE: 'Recipe 比對 II', GET_LOT_INFO: '讀盒號查批號',
+    FOUP_INSTALL_EQP: '盒子上機', MVIN: '進站', MVOUT: '出站', RUN_FAIL: '作業失敗', TAKE_OUT_FOUP: '要求退盒', TAKEOUT_FOUP: '要求退盒', DEMAND_PROD: '要貨',
+    WAFER_COUNT: '片數回報', CASSETTE_FUNCTION: '盒子功能', FUNCTION_EXECUTION: '功能執行', E142_OTHER_INFO_INSERT: '晶圓資料回報',
+    MeasurementData_Function: '量測資料', EQP_MSG: '機台訊息', SLOTMAP_COMPARE: 'Slot Map 比對', EQP_TRACKIN_CHECK: '進站檢查', EQP_START_CHECK: '開始作業檢查',
+    EQP_JOB_END: '作業結束處理', FOUP_REMOVE: '盒子移走', EQP_UN_CLAMP: '鬆開盒子', ADC_UPLOAD: 'ADC 上傳',
+  };
+  const STEP_SKIP_KEYS = /^(CMD|LOT_?ID|YEAR_CODE|BADGEID|LOT_OPER|EQP_NAME|EQP_ID|MACH_FACILITY|MACH_OPER|MACH_ID|QTY_UNIT|WAFER_INCH|SEND_MQ_LOCATION)$/;
+  const PHASES = ['', '派工與到站', '進站與確認', '生產', '完工與退盒'];
+  const SML_MILESTONE = new Set(['87500', '87532', '87561', '87504', '87543', '94503', '4', '94510', '87589', '87501']);
+  const normTag = s => String(s || '').replace(/_/g, '').toUpperCase();
+
+  function stepInfo(e) {
+    const d = e.data || {};
+    if (e.tag === 'JOB_STATUS') return '';
+    if (e.tag === 'CASSETTE_FUNCTION' || e.tag === 'FUNCTION_EXECUTION') return (d.ACTION || d.FUNCTION_TYPE || '') + (d.CASSETTEID ? '　盒號 ' + d.CASSETTEID : '');
+    const kv = Object.entries(d).filter(([k, v]) => v != null && v !== '' && v !== 'NA' && !STEP_SKIP_KEYS.test(k) && String(v).length < 60);
+    return kv.slice(0, 5).map(([k, v]) => k + '=' + v).join('　') || '';
+  }
+
+  function buildSteps(L) {
+    const items = [];
+    for (const e of L.events) {
+      if (e.tag === 'REPORT_MSG') {
+        const m = e.title.match(/^EAP_(\S+)\s*(.*)$/);
+        const name = m ? m[1] : 'REPORT_MSG', rest = m ? m[2].trim() : e.title;
+        const ok = e.cat === 'fail' ? false : /SUCCESS|TransferJobID_|\bOK\b/i.test(rest) ? true : /FAIL|NG\b|ERROR|不|無法/i.test(rest) ? false : null;
+        const res = { ok, msg: rest.replace(new RegExp('^EAP_' + name + '_?'), ''), ev: e };
+        const tgt = [...items].reverse().find(x => !x.sml && !x.res && e.ts - x.ev.ts <= 60000 && normTag(x.ev.tag === 'JOB_STATUS' ? (x.ev.data || {}).JOB_STATUS : x.ev.tag) === normTag(name));
+        if (tgt) tgt.res = res; else items.push({ ev: e, tag: name, res });
+        continue;
+      }
+      if (e.tag === 'WAFER_COUNT') {
+        const p = items[items.length - 1], slot = ((e.data || {}).Slot_Info || '').split('.').pop();
+        if (p && p.tag === 'WAFER_COUNT' && e.ts - p.ev.ts < 30000) { p.slots.push(slot); continue; }
+        items.push({ ev: e, tag: 'WAFER_COUNT', slots: [slot] });
+        continue;
+      }
+      const tag = e.tag === 'JOB_STATUS' ? (e.data || {}).JOB_STATUS || e.tag : e.tag;
+      items.push({ ev: e, tag, res: e.cat === 'fail' ? { ok: false, msg: e.title, ev: e } : null });
+    }
+    // 機台端的重要事件（SML），只取帶這個盒號、而且不是別批 Control Job 的
+    const boxes = [...L.cassettes];
+    const lo = L.first - 5 * MIN, hi = L.last + 5 * MIN;
+    for (const e of S.ev) {
+      if (e.src !== 'SML' || e.tag !== 'S6F11' || !SML_MILESTONE.has(String(e.ceid)) || e.ts < lo || e.ts > hi) continue;
+      if (!boxes.some(b => e.text.includes("'" + b + "'"))) continue;
+      if (/'CJ-/.test(e.text) && !e.text.includes("'CJ-" + L.lot + "'")) continue;
+      items.push({ ev: e, tag: 'CEID ' + e.ceid, sml: true });
+    }
+    items.sort((a, b) => a.ev.ts - b.ev.ts);
+    const ph = ts => L.jobEnd != null && ts >= L.jobEnd - 500 ? 4 : L.jobStart != null && ts >= L.jobStart - 500 ? 3 : L.mvin != null && ts >= L.mvin - 500 ? 2 : 1;
+    items.forEach(x => { x.phase = ph(x.ev.ts); });
+    return items;
+  }
+
+  function stepsTable(L) {
+    const items = buildSteps(L);
+    let cur = 0, rows = '';
+    const phStart = {};
+    items.forEach(x => { if (phStart[x.phase] == null) phStart[x.phase] = x.ev.ts; });
+    for (const x of items) {
+      if (x.phase !== cur) {
+        cur = x.phase;
+        const n = items.filter(y => y.phase === cur);
+        const span = n.length ? n[n.length - 1].ev.ts - n[0].ev.ts : 0;
+        rows += '<tr class="phase-row"><td colspan="5"><b>' + PHASES[cur] + '</b> <span class="muted">' + n.length + ' 個步驟' + (span ? '，' + fmtDur(span) : '') + '</span></td></tr>';
+      }
+      const e = x.ev;
+      let name, info;
+      if (x.sml) { name = srcTag('SML') + ' ' + esc(ceidName(e.ceid) || '機台事件') + ' <span class="muted mono small">' + esc(x.tag) + '</span>'; info = ''; }
+      else {
+        name = '<b>' + esc(STEP_NAME[x.tag] || (x.tag === 'JOB_START' ? '作業開始' : x.tag === 'JOB_END' ? '作業結束' : x.tag)) + '</b> <span class="muted mono small">' + esc(x.tag) + '</span>';
+        info = x.slots ? x.slots.length + ' 片：' + x.slots.join(', ') : (e.tag === 'REPORT_MSG' ? '' : stepInfo(e));
+      }
+      let res = '';
+      if (x.res) {
+        res = x.res.ok === true ? flowBadge('ok', '成功') : x.res.ok === false ? flowBadge('missing', '失敗') : '';
+        const msg = x.res.msg && !/^SUCCESS$/i.test(x.res.msg) ? x.res.msg : '';
+        if (msg) res += ' <span class="muted small wrapmsg" title="' + esc(msg) + '">' + esc(msg.slice(0, 90)) + '</span>';
+      }
+      let run = '';
+      if (!x.sml) {
+        const r = runsForEvent(e)[0];
+        if (r) run = '<button class="linkbtn" data-act="runopen" data-run="' + r.id + '" title="打開劇本的 Trace 紀錄">' + runBadge(r.st) + ' ' + (r.dur != null ? fmtDur(r.dur) : '') + '</button>';
+      }
+      rows += '<tr class="click" data-act="ctx" data-id="' + e.id + '"><td class="time">' + fmt(e.ts, false).slice(-8) + '</td><td class="nowrap">' + name + '</td>' +
+        '<td class="wrap small">' + esc(info) + '</td><td>' + res + '</td><td class="nowrap">' + run + '</td></tr>';
+    }
+    return '<p class="desc">CMD 的每個步驟一列，結果回報（REPORT_MSG）合併到對應步驟，Trace 劇本收成一個按鈕；另外列出帶這個盒號的機台事件（SML）。要看每一行原文請切到「原始紀錄」，或點列看前後 30 秒。</p>' +
+      '<div class="tbl-wrap"><table class="steps"><thead><tr><th>時間</th><th>步驟</th><th>重點</th><th>結果</th><th>劇本（Trace）</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+
+  // 晶圓進度：SML CEID 10（每片完成，帶片號和序號）；沒有 SML 時用 CMD E142_OTHER_INFO_INSERT（每片一筆，推測）
+  function findWafers(L) {
+    const lo = (L.jobStart != null ? L.jobStart : L.first) - MIN, hi = (L.jobEnd != null ? L.jobEnd : L.last) + 2 * MIN;
+    const out = [];
+    for (const e of S.ev) {
+      if (e.src !== 'SML' || e.tag !== 'S6F11' || String(e.ceid) !== '10' || e.ts < lo || e.ts > hi) continue;
+      const As = [...e.text.matchAll(/<A \[\d+\] '([^']*)'>/g)].map(m => m[1]);
+      const U4 = [...e.text.matchAll(/<U4 \[1\] (\d+)>/g)].map(m => m[1]);
+      if (!As[0] || !(As[0] === L.lot || As[0].startsWith(L.lot + '-'))) continue;
+      out.push({ ts: e.ts, ev: e, wafer: As[1] || '', seq: +U4[U4.length - 1] || null });
+    }
+    if (out.length) return { src: 'SML', list: out };
+    const rd = lotReads(L).sort((a, b) => a.ts - b.ts).map((r, i) => ({ ts: r.ts, ev: r.ev, wafer: r.id, seq: i + 1, slot: r.slot }));
+    // 讀刻號在每片開始時，E142 在完成時：用「上一片完成到這片完成之間」讀到的刻號對應（不是每片都會讀刻號）
+    const e142 = L.events.filter(e => e.tag === 'E142_OTHER_INFO_INSERT');
+    const cmd = e142.map((e, i) => {
+      const prev = i ? e142[i - 1].ts : -Infinity, r = rd.filter(x => x.ts > prev && x.ts <= e.ts).pop();
+      return { ts: e.ts, ev: e, wafer: r ? r.wafer + '（Slot ' + r.slot + '）' : '', seq: null };
+    });
+    if (cmd.length) return { src: rd.length ? 'CMD+READ' : 'CMD', list: cmd };
+    return { src: rd.length ? 'READ' : '', list: rd };
+  }
+
+  function waferCard(L) {
+    const W = findWafers(L);
+    const wc = L.events.filter(e => e.tag === 'WAFER_COUNT');
+    if (!W.list.length && !wc.length) return '';
+    const qty = +L.qty || 0, n = W.list.length, total = Math.max(qty, n);
+    W.list.forEach((w, i) => { if (!w.seq) w.seq = i + 1; w.gap = w.ts - (i ? W.list[i - 1].ts : (L.jobStart != null ? L.jobStart : w.ts)); });
+    const state = L.jobEnd != null ? flowBadge('ok', '作業結束，' + n + (qty ? ' / ' + qty : '') + ' 片') :
+      L.jobStart != null ? (qty && n >= qty ? flowBadge('fail', n + ' / ' + qty + ' 片都完成了，但沒有作業結束紀錄') :
+        flowBadge('pending', '目前完成 ' + n + (qty ? ' / ' + qty : '') + ' 片' + (qty && n < qty ? '，正在做第 ' + (n + 1) + ' 片' : ''))) : '';
+    const boxes = Array.from({ length: total }, (_, i) => {
+      const w = W.list[i];
+      return '<div class="slot ' + (w ? 's3' : 's1') + '"><b>' + (i + 1) + '</b><span>' + (w ? '完成' : '未完成') + '</span>' + (w && w.wafer ? '<small>' + esc(w.wafer) + '</small>' : '') + '</div>';
+    }).join('');
+    const avg = n > 1 ? fmtDur(Math.round(W.list.slice(1).reduce((s, w) => s + w.gap, 0) / (n - 1))) : '';
+    const rows = W.list.map(w => '<tr><td>第 ' + w.seq + ' 片</td><td class="mono">' + esc(w.wafer || '—') + '</td><td class="time"><button class="linkbtn" data-act="ctx" data-id="' + w.ev.id + '">' + fmt(w.ts, false) + '</button></td><td class="num">' + fmtDur(w.gap) + '</td></tr>').join('');
+    const srcNote = W.src === 'READ' ? '來源：CMD SubStrateReading，每片在 PreAligner 讀刻號時送一次（片號欄是讀到的刻號），代表這片開始處理，不是完成。' :
+      W.src === 'CMD+READ' ? '來源：完成時間用 CMD E142_OTHER_INFO_INSERT（每片一筆，依筆數和片數相同推測）；片號欄是 SubStrateReading 依序讀到的刻號。' : W.src === 'SML' ? '來源：機台每做完一片送的 CEID 10（帶片號和序號）。' : W.src === 'CMD' ? '來源：CMD E142_OTHER_INFO_INSERT，每片一筆（依筆數和片數相同推測，沒有片號）。' : '這段時間沒有每片完成的紀錄。';
+    const wcLine = wc.length ? '<p class="desc">片數回報 WAFER_COUNT：' + wc.map(e => ((e.data || {}).Slot_Info || '').split('.').pop()).join(', ') + '　共 ' + wc.length + ' 片，' +
+      '<button class="linkbtn" data-act="ctx" data-id="' + wc[0].id + '">' + fmt(wc[0].ts, false) + '</button>' + (L.mvout != null ? '（出站後 ' + fmtDur(wc[0].ts - L.mvout) + '，盒子移走時一次送出，不是即時進度）' : '') + '</p>' : '';
+    return '<div class="flow"><div class="flow-head"><h3>晶圓進度　<span class="muted">' + (avg ? '平均每片 ' + avg : '') + '</span></h3><div>' + state + '</div></div>' +
+      (n ? '<div class="slots">' + boxes + '</div>' : '') +
+      (n ? '<div class="tbl-wrap"><table class="mini"><thead><tr><th>序號</th><th>片號</th><th>完成時間</th><th class="num">距上一片（第 1 片從作業開始算）</th></tr></thead><tbody>' + rows + '</tbody></table></div>' : '') +
+      '<p class="desc small">' + srcNote + '</p>' + wcLine + '</div>';
+  }
+
+  /* ================= 批次追蹤 ================= */
+
+  function viewLots() {
+    const q = S.lotView.q.trim().toLowerCase();
+    const lots = S.lots.filter(L => !q || [L.lot, ...L.cassettes, L.recipe || '', ...L.eqps].join(' ').toLowerCase().includes(q));
+    const rows = lots.map(L => '<tr class="click' + (S.lotView.sel === L.lot ? ' open' : '') + '" data-act="lotrow" data-lot="' + esc(L.lot) + '">' +
+      '<td class="mono nowrap"><b>' + esc(L.lot) + '</b></td><td class="mono">' + esc([...L.cassettes].join(', ')) + '</td>' +
+      '<td>' + esc([...L.ports].join(', ')) + '</td><td class="mono">' + esc([...L.eqps].join(', ') || '—') + '</td>' +
+      '<td class="mono recipe">' + esc(L.recipe || '—') + '</td><td>' + esc(L.oper || '—') + '</td><td class="num">' + esc(L.qty || '—') + '</td>' +
+      '<td class="time">' + (L.mvin ? fmt(L.mvin, false) : '—') + '</td><td class="time">' + (L.mvout ? fmt(L.mvout, false) : '—') + '</td>' +
+      '<td class="num nowrap">' + fmtDur(L.dur) + '</td><td class="nowrap">' + esc(L.status) + '</td>' +
+      '<td class="nowrap">' + modeBadge(L.mode) + '</td><td class="nowrap">' + flowBadge(L.flow.vst, L.flow.verdict) + '</td>' +
+      '<td class="num">' + (L.fails ? catBadge('fail').replace(CATS.fail.label, String(L.fails)) : '0') + '</td><td class="num">' + (L.alarms.length ? catBadge('alarm').replace(CATS.alarm.label, String(L.alarms.length)) : '0') + '</td><td class="num">' + L.events.length + '</td></tr>').join('');
+    let detail = '';
+    const L = S.lots.find(x => x.lot === S.lotView.sel);
+    if (L) {
+      let evs = L.events;
+      if (S.lotView.withOthers) {
+        const lo = L.first - 30 * MIN, hi = L.last + 30 * MIN;
+        const ids = new Set(evs.map(e => e.id));
+        // 整個字比對：查 44BWCZ 時不要把子批 44BWCZB003 也算進來
+        const re = wordRe(L.lot);
+        const more = S.ev.filter(e => e.ts >= lo && e.ts <= hi && !ids.has(e.id) && re.test(e.text));
+        evs = evs.concat(more).sort((a, b) => a.ts - b.ts);
+      }
+      const steps = evs.map(e => '<tr class="click" data-act="ctx" data-id="' + e.id + '"><td class="time">' + fmt(e.ts) + '</td><td>' + srcTag(e.src) + '</td>' +
+        '<td>' + catBadge(e.cat) + '</td><td class="mono">' + esc(e.tag) + '</td><td class="wrap">' + esc(e.title) + '</td></tr>').join('');
+      detail = '<div class="card"><div class="card-head"><div><h2>批號 ' + esc(L.lot) + ' 的處理過程</h2>' +
+        '<p class="desc">盒號 ' + esc([...L.cassettes].join(', ')) + '　Recipe ' + esc(L.recipe || '—') + '　' + esc(L.status) +
+        (L.dur != null ? '　進站到出站 ' + fmtDur(L.dur) : '') + '。點任一列可到時間軸看前後 30 秒。</p>' +
+        '<p class="desc">上下貨方式：' + modeBadge(L.mode) + (L.mode && L.mode.why ? ' <span class="muted">' + esc(L.mode.why) + '</span>' : '') + '</p></div>' +
+        '<div class="filters" style="margin:0"><button class="btn small" data-act="lottl" data-lot="' + esc(L.lot) + '">在時間軸查看</button></div></div>' +
+        flowCard(L) + jobCard(L) + gbCard(L) + scanCard(L) + waferCard(L) + alarmCard(L) +
+        '<div class="flow"><div class="flow-head"><h3>處理紀錄</h3><div class="seg">' +
+        '<button class="btn small' + (S.lotView.raw ? '' : ' on') + '" data-act="lotmode" data-mode="steps">精簡步驟</button>' +
+        '<button class="btn small' + (S.lotView.raw ? ' on' : '') + '" data-act="lotmode" data-mode="raw">原始紀錄</button></div></div>' +
+        (S.lotView.raw
+          ? '<div class="filters"><label><input type="checkbox" id="lotOthers"' + (S.lotView.withOthers ? ' checked' : '') + '> 也列出提到這個批號的 SML / Trace 紀錄</label></div>' +
+            '<div class="tbl-wrap"><table><thead><tr><th>時間</th><th>來源</th><th>分類</th><th>標籤</th><th>內容</th></tr></thead><tbody>' + steps + '</tbody></table></div>'
+          : stepsTable(L)) + '</div></div>';
+    }
+    // 盒號查詢結果
+    let hits = '';
+    if (q) {
+      const boxes = [...S.boxes.values()].filter(B => B.box.toLowerCase().includes(q))
+        .sort((a, b) => (a.box.toLowerCase() === q ? -1 : 0) - (b.box.toLowerCase() === q ? -1 : 0) || b.n - a.n).slice(0, 6);
+      hits = boxes.map(B => '<div class="hit-card"><h3><span class="k">盒號</span><span class="mono">' + esc(B.box) + '</span></h3>' +
+        '<p class="muted">' + fmtRange(B.first, B.last) + '</p>' +
+        '<p>CMD 紀錄 ' + num(B.n) + ' 筆　Port ' + esc([...B.ports].join(', ') || '—') +
+        (B.fails ? '　' + catBadge('fail').replace(CATS.fail.label, '失敗 ' + B.fails) : '') + '</p>' +
+        '<div class="lots">' + ([...B.lots].map(l => '<button class="chip" data-act="openlot" data-lot="' + esc(l) + '">批號 ' + esc(l) + '</button>').join('') ||
+          '<span class="muted">沒有對應的批號</span>') + '</div>' +
+        '<div class="detail-actions"><button class="btn small" data-act="lottl" data-lot="' + esc(B.box) + '">在時間軸查看這個盒號（含 SML / Trace）</button></div></div>').join('');
+      if (hits) hits = '<div class="hits">' + hits + '</div>';
+    }
+    return '<div class="card"><h2>批次追蹤（批號／盒號）</h2><p class="desc">從 CMD log 整理每個批號（LOT）的進站（MVIN）、作業開始/結束、出站（MVOUT）。輸入批號或盒號查詢；點一列可看完整處理過程。</p>' +
+      '<div class="filters"><input type="search" id="lotQ" placeholder="輸入批號或盒號（也可查 Recipe、機台）" value="' + esc(S.lotView.q) + '">' +
+      '<span class="muted">' + lots.length + ' 個批號' + (q && S.boxes.size ? '，' + [...S.boxes.keys()].filter(b => b.toLowerCase().includes(q)).length + ' 個盒號' : '') + '</span></div>' + hits +
+      (lots.length ? '<div class="tbl-wrap"><table><thead><tr><th>批號</th><th>盒號</th><th>Port</th><th>機台</th><th>Recipe</th><th>站別</th><th class="num">數量</th>' +
+        '<th>進站</th><th>出站</th><th class="num">處理時間</th><th>狀態</th><th>上下貨</th><th>流程檢查</th><th class="num">失敗</th><th class="num">警報</th><th class="num">事件</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+        : '<div class="empty">' + (q ? '沒有符合「' + esc(S.lotView.q) + '」的批號' : '沒有找到批號資料（需要 CMD log）') + '</div>') + '</div>' + detail;
+  }
+
+  /* ================= 時間軸 ================= */
+
+  // 整個字比對：查 44BWCZ 時不要把子批 44BWCZB003 也算進來（前後不能緊接英數字）
+  function wordRe(s) {
+    return new RegExp('(^|[^0-9A-Za-z])' + String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![0-9A-Za-z])');
+  }
+
+  function tlMatches() {
+    const f = S.tl, q = f.q.trim().toLowerCase();
+    const lotRe = f.lot ? wordRe(f.lot) : null;
+    return S.ev.filter(e => {
+      if (!f.src[e.src]) return false;
+      if (f.cat === 'any') { if (!e.cat) return false; } else if (f.cat && e.cat !== f.cat) return false;
+      if (f.from != null && e.ts < f.from) return false;
+      if (f.to != null && e.ts > f.to) return false;
+      if (f.group && e._g !== f.group) return false;
+      if (f.run != null) { const r = S.runOf.get(e.id); if (!r || r.id !== f.run) return false; }
+      if (lotRe && e.lot !== f.lot && e.cassette !== f.lot && !lotRe.test(e.text)) return false; // 批號或盒號，完全比對
+      if (q) { if (e._lc === undefined) e._lc = (e.tag + ' ' + e.title + ' ' + e.text).toLowerCase(); if (!e._lc.includes(q)) return false; }
+      return true;
+    });
+  }
+
+  function viewTimelineShell() {
+    const f = S.tl;
+    const catOpts = [['', '全部事件'], ['any', '只看異常']].concat(CAT_ORDER.map(c => [c, CATS[c].label]))
+      .map(([v, l]) => '<option value="' + v + '"' + (f.cat === v ? ' selected' : '') + '>' + l + '</option>').join('');
+    const srcChips = ['CMD', 'SML', 'TRACE'].map(s => '<button class="chip' + (f.src[s] ? ' on' : '') + '" data-act="src" data-src="' + s + '" title="' + SRC_DESC[s] + '">' +
+      (f.src[s] ? '✓ ' : '') + SRC_LABEL[s] + '</button>').join('');
+    const special = [];
+    if (f.lot) special.push('<button class="chip on" data-act="rmlot">' + (S.boxes.has(f.lot) ? '盒號' : '批號') + '：' + esc(f.lot) + ' ✕</button>');
+    if (f.run != null) special.push('<button class="chip on" data-act="rmrun">劇本執行：' + esc(f.runLabel || '') + ' ✕</button>');
+    if (f.group) special.push('<button class="chip on" data-act="rmgroup" title="' + esc(f.groupLabel) + '">異常群組：' + esc(f.groupLabel.slice(0, 40)) + ' ✕</button>');
+    return '<div class="card"><h2>時間軸</h2><p class="desc">三種 log 依時間合併在一起。點一列看原始內容、同 TID 的對應訊息，或前後 30 秒發生的所有事。</p>' +
+      '<div class="filters">' +
+      '<span class="chips">' + srcChips + '</span>' +
+      '<select id="tlCat" aria-label="分類">' + catOpts + '</select>' +
+      '<input type="search" id="tlQ" placeholder="搜尋文字（批號、盒號、ALID、元件名稱…）" value="' + esc(f.q) + '">' +
+      '<label>從 <input type="datetime-local" step="1" id="tlFrom" value="' + toInput(f.from) + '"></label>' +
+      '<label>到 <input type="datetime-local" step="1" id="tlTo" value="' + toInput(f.to) + '"></label>' +
+      special.join('') +
+      '<button class="btn ghost small" data-act="tlclear">清除篩選</button></div>' +
+      '<div id="tlResults"></div></div>';
+  }
+
+  function renderTimelineResults(scrollToOpen) {
+    const box = $('#tlResults'); if (!box) return;
+    const list = tlMatches();
+    const pages = Math.max(1, Math.ceil(list.length / PAGE));
+    if (S.tl.page >= pages) S.tl.page = pages - 1;
+    const from = S.tl.page * PAGE, slice = list.slice(from, from + PAGE);
+    const rows = slice.map(e => {
+      const open = S.tl.open === e.id;
+      let html = '<tr class="click' + (open ? ' open' : '') + '" data-act="tlrow" data-id="' + e.id + '" id="ev' + e.id + '">' +
+        '<td class="time">' + fmt(e.ts) + '</td><td>' + srcTag(e.src) + '</td><td>' + catBadge(e.cat) + '</td>' +
+        '<td class="mono">' + esc(e.src === 'SML' ? e.dir + ' ' + e.tag : e.tag) + '</td><td class="wrap">' + esc(evTitle(e)) + '</td></tr>';
+      if (open) html += '<tr class="detail"><td colspan="5">' + eventDetail(e) + '</td></tr>';
+      return html;
+    }).join('');
+    const pager = pages > 1 ? '<div class="pager"><button class="btn small" data-act="page" data-p="' + (S.tl.page - 1) + '"' + (S.tl.page ? '' : ' disabled') + '>上一頁</button>' +
+      '第 ' + (S.tl.page + 1) + ' / ' + pages + ' 頁<button class="btn small" data-act="page" data-p="' + (S.tl.page + 1) + '"' + (S.tl.page < pages - 1 ? '' : ' disabled') + '>下一頁</button></div>' : '';
+    box.innerHTML = '<p class="count-line">符合 ' + num(list.length) + ' 筆' + (list.length > PAGE ? '，顯示第 ' + num(from + 1) + '–' + num(from + slice.length) + ' 筆' : '') + '</p>' +
+      (list.length ? '<div class="tbl-wrap"><table><thead><tr><th>時間</th><th>來源</th><th>分類</th><th>標籤</th><th>內容</th></tr></thead><tbody>' + rows + '</tbody></table></div>' + pager
+        : '<div class="empty">沒有符合條件的事件</div>');
+    if (scrollToOpen && S.tl.open != null) {
+      const r = document.getElementById('ev' + S.tl.open);
+      if (r) r.scrollIntoView({ block: 'center' });
+    }
+  }
+
+  function eventDetail(e) {
+    const kv = [['檔案', e.file + ' 第 ' + e.line + ' 行'], ['等級', e.level]];
+    if (e.src === 'CMD') kv.push(['類型', e.dir]);
+    if (e.src === 'SML') kv.push(['方向', e.way === 'Rcvd' ? 'EAP 收到（機台 → EAP）' : 'EAP 送出（EAP → 機台）'], ['訊息', e.tag + ' ' + e.name]);
+    if (e.src === 'TRACE' && e.tagRaw !== e.tag) kv.push(['劇本實例', e.tagRaw]);
+    if (e.component) kv.push(['元件', e.component]);
+    [['批號', e.lot], ['盒號', e.cassette], ['Port', e.port], ['機台', e.eqp], ['Recipe', e.recipe], ['TID', e.tid],
+      ['CEID', e.ceid && e.ceid + (ceidName(e.ceid) ? ' ' + ceidName(e.ceid) : '')], ['CEID 說明', e.ceid && (DICT.ceid[e.ceid] || {}).note],
+      ['ALID', e.alid], ['ALID 說明', e.alid && DICT.alid && (DICT.alid[e.alid] || {}).note]]
+      .forEach(([k, v]) => { if (v != null && v !== '') kv.push([k, v]); });
+    if (e.dur != null) kv.push(['劇本耗時', fmtDur(e.dur)]);
+    const raw = e.src === 'CMD' && e.data ? e.text.slice(0, e.text.indexOf('{')) + '\n' + JSON.stringify(e.data, null, 2) : e.text;
+
+    let related = '';
+    if (e.tid != null) {
+      const rel = (S.tidIdx.get(e.tid) || []).filter(x => x !== e && Math.abs(x.ts - e.ts) <= 120000).slice(0, 30);
+      if (rel.length) related = '<div class="related"><b>同 TID ' + e.tid + ' 的紀錄（前後 2 分鐘內）</b><table><tbody>' +
+        rel.map(x => '<tr class="click" data-act="ctx" data-id="' + x.id + '"><td class="time">' + fmt(x.ts) + '</td><td>' + srcTag(x.src) + '</td><td>' + catBadge(x.cat) +
+          '</td><td class="mono">' + esc(x.src === 'SML' ? x.dir + ' ' + x.tag : x.tag) + '</td><td class="wrap">' + esc(x.title) + '</td></tr>').join('') + '</tbody></table></div>';
+    }
+    return '<div class="kv">' + kv.map(([k, v]) => '<span><b>' + k + '</b>' + esc(v) + '</span>').join('') + '</div>' +
+      '<div class="detail-actions"><button class="btn small" data-act="ctx" data-id="' + e.id + '">看前後 30 秒（全部來源）</button>' +
+      (e.lot ? '<button class="btn small" data-act="openlot" data-lot="' + esc(e.lot) + '">追蹤批號 ' + esc(e.lot) + '</button>' : '') +
+      (e.cassette ? '<button class="btn small" data-act="lottl" data-lot="' + esc(e.cassette) + '">盒號 ' + esc(e.cassette) + ' 的所有紀錄</button>' : '') + '</div>' +
+      runSection(e) + related + '<details class="rawbox"' + (e.src !== 'CMD' || !covered(e.ts) ? ' open' : '') + '><summary>原始內容</summary><pre class="raw">' + esc(raw) + '</pre></details>';
+  }
+
+  /* ---------- 右側詳細面板：在批次追蹤、搬運頁看單筆紀錄或劇本，不離開目前頁面 ---------- */
+  const drawerHist = [];
+  function openDrawer(o, back) {
+    let d = document.getElementById('drawer');
+    if (!back) { if (d && d.classList.contains('on') && d._cur) drawerHist.push(d._cur); else drawerHist.length = 0; }
+    if (!d) {
+      d = document.createElement('aside');
+      d.id = 'drawer';
+      d.addEventListener('click', onClick);
+      document.body.appendChild(d);
+    }
+    let title, body;
+    if (o.run) {
+      const r = o.run;
+      title = '劇本 ' + esc(r.inst) + '　<span class="muted">' + fmt(r.ts) + '</span>';
+      const lines = r.lines.map(x => '<tr class="click" data-act="ctx" data-id="' + x.id + '"><td class="time">' + fmt(x.ts, false).slice(-12) + '</td><td class="mono small">' + esc(x.component || '') + '</td><td class="wrap small">' + esc(x.title) + '</td></tr>').join('');
+      body = runCard(r) + '<details class="scan-detail" open><summary>這次執行的每一行 Trace（' + r.lines.length + ' 行，點一行看原文）</summary>' +
+        '<div class="tbl-wrap"><table class="mini"><tbody>' + lines + '</tbody></table></div></details>';
+    } else {
+      const e = o.ev;
+      title = srcTag(e.src) + ' ' + esc(e.src === 'SML' ? e.dir + ' ' + e.tag : e.tag) + '　<span class="muted">' + fmt(e.ts) + '</span>';
+      body = '<p class="wrap">' + esc(evTitle(e)) + '</p>' + eventDetail(e).replace('data-act="ctx" data-id="' + e.id + '">看前後 30 秒（全部來源）', 'data-act="ctxgo" data-id="' + e.id + '">到時間軸看前後 30 秒（全部來源）');
+    }
+    d._cur = o;
+    d.innerHTML = '<div class="drawer-head">' + (drawerHist.length ? '<button class="btn small ghost" data-act="drawerback">← 返回</button>' : '') + '<h3>' + title + '</h3>' +
+      '<button class="btn small ghost" data-act="drawerclose" title="關閉（Esc）">✕ 關閉</button></div><div class="drawer-body">' + body + '</div>';
+    d.classList.add('on');
+    d.querySelector('.drawer-body').scrollTop = 0;
+  }
+  function closeDrawer() { const d = document.getElementById('drawer'); if (d) d.classList.remove('on'); }
+  document.addEventListener('keydown', ev => { if (ev.key === 'Escape') closeDrawer(); });
+
+  function goTimeline(opts) {
+    closeDrawer();
+    S.tl =Object.assign(defaultTl(), opts || {});
+    if (S.tl.focus != null) {
+      const list = tlMatches();
+      const idx = list.findIndex(e => e.id === S.tl.focus);
+      if (idx >= 0) { S.tl.page = Math.floor(idx / PAGE); S.tl.open = S.tl.focus; }
+      delete S.tl.focus;
+    }
+    S.tab = 'timeline';
+    render();
+    renderTimelineResults(true);
+    if (S.tl.open == null) window.scrollTo({ top: 0 });
+  }
+
+  /* ================= 劇本串連：CMD → Trace 劇本 → SML =================
+     Trace 的每一行都帶 [劇本名稱#編號]，同一次執行從「建立劇本變數／ScenarioStart」開始。
+     - 劇本之間：元件寫「完成 "X" 劇本(非)同步呼叫」，緊接著建立的 X 就是被它呼叫的
+     - 機台事件：[PrimaryIn] 寫「S6F11 (TID:n) 開始執行處理程序」「CEID:x 對應的邏輯元件」
+     - SML：元件寫「傳送/收到 SxFy …訊息(TID=n)」，用 TID + SxFy 對到 SML log
+     - CMD：CMD 名稱就是劇本名稱，取 3 秒內、參數最吻合的那一次 */
+
+  const DICT = window.CIM_DICT || { ceid: {}, alid: {} };
+
+  function buildRuns(ev) {
+    const runs = [], runOf = new Map(), ceidAuto = new Map(), smlRuns = new Map(), runsByName = new Map();
+    const byFile = new Map();
+    for (const e of ev) if (e.src === 'TRACE') { let a = byFile.get(e.file); if (!a) byFile.set(e.file, a = []); a.push(e); }
+    const spans = [], fileEnd = new Map();
+    for (const list of byFile.values()) {
+      list.sort((a, b) => a.line - b.line);
+      spans.push([list[0].ts, list[list.length - 1].ts]);
+      fileEnd.set(list[0].file, Math.max(...list.map(x => x.ts)));
+      const open = new Map(), pending = [];
+      let prim = null;
+      for (const e of list) {
+        const t = e.text;
+        let m;
+        while (pending.length && e.ts - pending[0].ts > 5000) pending.shift();
+        if (e.tag === 'SYSTEM') continue;
+        if (e.tagRaw === 'PrimaryIn') {
+          if ((m = t.match(/(S\d+F\d+) \(TID:(\d+)\) 開始執行處理程序/))) prim = { sf: m[1], tid: +m[2], ts: e.ts, ev: e };
+          else if (prim && (m = t.match(/CEID:(\w+) 對應的邏輯元件:\s*"([^"]+)"/))) {
+            prim.ceid = m[1]; prim.logic = m[2];
+            if (!ceidAuto.has(m[1])) ceidAuto.set(m[1], m[2]);
+          }
+          if ((m = t.match(/完成 "([^"]+)" 劇本(?:同步|非同步)呼叫/))) pending.push({ name: m[1], ts: e.ts, prim, comp: e.component, from: null });
+          continue;
+        }
+        let run = open.get(e.tagRaw);
+        const startish = /建立劇本LI變數|劇本沒有LI變數|產生劇本總共耗時|"ScenarioStart"/.test(t);
+        if (!run || (startish && run.started)) {
+          run = { id: runs.length, name: e.tag, inst: e.tagRaw, file: e.file, ts: e.ts, last: e.ts, lines: [], path: [], secs: [], ws: [],
+            children: [], parent: null, prim: null, callerComp: '', warn: 0, err: 0, msg: '', end: '', started: false, dur: null };
+          for (let i = pending.length - 1; i >= 0; i--) {
+            const p = pending[i];
+            if (p.name === e.tag) {
+              pending.splice(i, 1);
+              run.callerComp = p.comp || '';
+              if (p.from) { run.parent = p.from; p.from.children.push(run); } else run.prim = p.prim;
+              break;
+            }
+          }
+          runs.push(run); open.set(e.tagRaw, run);
+          let a = runsByName.get(run.name); if (!a) runsByName.set(run.name, a = []); a.push(run);
+        }
+        run.lines.push(e); runOf.set(e.id, run);
+        if (e.ts > run.last) run.last = e.ts;
+        const c = e.component;
+        if (c === 'ScenarioStart') run.started = true;
+        else if (c && run.path[run.path.length - 1] !== c) run.path.push(c);
+        if (c && /^ScenarioEnd/.test(c)) run.end = c;
+        if (e.dur != null) run.dur = e.dur;
+        if (e.level === 'WARN') { run.warn++; if (!run.warnTitle) run.warnTitle = e.title; }
+        if (e.level === 'ERROR') run.err++;
+        if ((m = t.match(/完成 "([^"]+)" 劇本(?:同步|非同步)呼叫/))) pending.push({ name: m[1], ts: e.ts, from: run, comp: c });
+        const re = /(傳送|收到)(S\d+F\d+) (\w+)訊息\(TID=(\d+)\)/g;
+        while ((m = re.exec(t))) run.secs.push({ out: m[1] === '傳送', sf: m[2], kind: m[3], tid: +m[4], ts: e.ts, comp: c, ev: e });
+        if (c && /^WS_/.test(c) && /呼叫的方法名稱/.test(t)) {
+          const w = { comp: c, svc: (t.match(/呼叫的服務名稱:\s*(\S+)/) || [])[1] || '', method: (t.match(/呼叫的方法名稱:\s*(\S+)/) || [])[1] || '',
+            ret: (t.match(/執行後回傳:\s*(\S+)/) || [])[1] || '', outs: [], ev: e };
+          const pd = t.split('產生PD變數')[1] || '';
+          const ro = /名稱:\s*(out_\w+),\s*型態:\s*\w+,\s*內容:\s*"([^"]*)"/g;
+          while ((m = ro.exec(pd))) if (m[2]) w.outs.push([m[1], m[2]]);
+          run.ws.push(w);
+        }
+        if ((m = t.match(/設定 TV\[(?:MSG_TO_REPORT|MSG_TO_EQP)\] = "([^"]+)"/))) run.msg = m[1];
+      }
+    }
+    // Trace 的 TID 對到 SML
+    const findSml = (tid, sf, ts) => (S.tidIdx.get(tid) || []).find(x => x.src === 'SML' && x.tag === sf && Math.abs(x.ts - ts) < 10000) || null;
+    const addSml = (sml, run) => { if (!sml) return; let a = smlRuns.get(sml.id); if (!a) smlRuns.set(sml.id, a = []); if (!a.includes(run)) a.push(run); };
+    for (const r of runs) {
+      for (const s of r.secs) { s.sml = findSml(s.tid, s.sf, s.ts); addSml(s.sml, r); }
+      if (r.prim) {
+        if (r.prim.sml === undefined) r.prim.sml = findSml(r.prim.tid, r.prim.sf, r.prim.ts);
+        addSml(r.prim.sml, r);
+      }
+      r.st = runStatus(r, fileEnd.get(r.file));
+      markRunFail(r);
+    }
+    return { runs, runOf, ceidAuto, smlRuns, runsByName, traceSpans: spans };
+  }
+
+  // 失敗分支：走到名稱含 Fail/Error/NG/Abort/Timeout 的元件（送 SECS 的元件如 S10F3_SendErrorMessage 不算），或有 ERROR
+  // 需注意：服務回傳 False 但劇本照常走完，或有 WARN
+  const BAD_COMP = c => /Fail|Error|_NG|NG_|Abort|TimeOut|Timeout/.test(c) && !/^S\d+F\d+_/.test(c);
+  function runStatus(r, fileEnd) {
+    const why = [], note = [];
+    r.path.filter(BAD_COMP).forEach(c => why.push('走到 ' + c));
+    if (r.err) why.push(r.err + ' 行 ERROR');
+    const wsFalse = r.ws.filter(w => /^false$/i.test(w.ret)).map(w => w.comp);
+    if (wsFalse.length) note.push([...new Set(wsFalse)].join('、') + ' 回傳 False');
+    if (why.length) return { k: 'fail', why: why.concat(note) };
+    if (r.warn) note.push(r.warn + ' 行 WARN：' + (r.warnTitle || '').slice(0, 160) + (r.warn > 1 ? ' 等' : ''));
+    if (note.length) return { k: 'warn', why: note };
+    if (!r.end && r.dur == null && fileEnd - r.last < 30000) return { k: 'open', why: ['沒有看到結束，log 檔在這之後就結束了'] };
+    return { k: 'ok', why: [] };
+  }
+  // 走到失敗分支的劇本：把第一個失敗元件那一行標成「失敗回報」，讓它出現在異常彙整和時間軸
+  // 標題用劇本名稱（不含 #編號）加原因，同樣的失敗才會合併成一列
+  function markRunFail(r) {
+    for (const e of r.lines) if (e._runFail) { e.cat = e._origCat; e.title = e._origTitle; e._runFail = false; }
+    if (r.st.k !== 'fail') return;
+    const e = r.lines.find(x => x.component && BAD_COMP(x.component)) || r.lines.find(x => x.level === 'ERROR') ||
+      (r.ws.find(w => /^false$/i.test(w.ret)) || {}).ev || r.lines[0];
+    e._origCat = e.cat; e._origTitle = e.title; e._runFail = true; e._lc = undefined;
+    e.cat = 'fail';
+    const ws = r.ws.filter(w => /^false$/i.test(w.ret)).map(w => (w.method || w.comp) + ' 回傳 False');
+    e.title = '劇本 ' + r.name + ' 走到失敗分支' + (ws.length ? '：' + [...new Set(ws)].join('、') : '') + (r.msg ? '：' + r.msg : '');
+  }
+
+  const RUN_ST = {
+    ok: { icon: '✓', label: '正常' },
+    fail: { icon: '✕', label: '失敗分支', color: 'var(--c-fail)' },
+    warn: { icon: '!', label: '需注意', color: 'var(--c-warn)' },
+    open: { icon: '…', label: '沒有結束紀錄' },
+  };
+
+  function ceidName(id) {
+    if (id == null) return '';
+    const d = DICT.ceid && DICT.ceid[id];
+    if (d && d.name) return d.name;
+    const a = S.ceidAuto && S.ceidAuto.get(String(id));
+    return a ? a.replace(/^LG_/, '').replace(/_\d+$/, '') : '';
+  }
+  function evTitle(e) {
+    const n = e.ceid ? ceidName(e.ceid) : '';
+    return e.title + (n ? '〔' + n + '〕' : '');
+  }
+
+  function covered(ts) { return (S.traceSpans || []).some(([a, b]) => ts >= a - 1000 && ts <= b + 1000); }
+
+  // 一筆紀錄對應的劇本執行
+  function runsForEvent(e) {
+    if (e.src === 'TRACE') { const r = S.runOf.get(e.id); return r ? [r] : []; }
+    if (e.src === 'SML') return S.smlRuns.get(e.id) || [];
+    const cands = (S.runsByName.get(e.tag) || []).filter(r => Math.abs(r.ts - e.ts) <= 3000);
+    if (cands.length) {
+      // 參數最吻合的優先（CMD 的參數值會出現在劇本開頭的變數區），再比時間
+      const vals = Object.values(e.data || {}).map(String).filter(v => v.length >= 3 && v !== 'NA' && v !== e.tag);
+      const score = r => { const head = r.lines.slice(0, 3).map(x => x.text).join('\n'); return vals.filter(v => head.includes(v)).length; };
+      cands.sort((a, b) => score(b) - score(a) || Math.abs(a.ts - e.ts) - Math.abs(b.ts - e.ts));
+      return [cands[0]];
+    }
+    // 沒有同名劇本（例如回覆類的 CMD）：找當時正在跑、而且內容提到這個名稱的劇本
+    return S.runs.filter(r => e.ts >= r.ts - 1000 && e.ts <= r.last + 1000 && r.lines.some(x => x.text.includes(e.tag))).slice(0, 3);
+  }
+
+  function rootTrigger(r) {
+    const chain = [];
+    let x = r;
+    while (x) { chain.unshift(x); if (!x.parent) break; x = x.parent; }
+    return { chain, prim: chain[0].prim };
+  }
+
+  function runBadge(st) {
+    const s = RUN_ST[st.k];
+    return '<span class="badge" title="' + esc(st.why.join('；')) + '"><b class="fi"' + (s.color ? ' style="color:' + s.color + '"' : '') + '>' + s.icon + '</b>' + s.label + '</span>';
+  }
+
+  function smlLine(x, extra) {
+    return '<tr class="click" data-act="ctx" data-id="' + x.id + '"><td class="time">' + fmt(x.ts) + '</td><td>' + srcTag('SML') + '</td>' +
+      '<td class="mono nowrap">' + esc(x.dir + ' ' + x.tag) + '</td><td class="wrap">' + esc(evTitle(x)) + (extra ? ' <span class="muted">' + esc(extra) + '</span>' : '') + '</td></tr>';
+  }
+
+  function runCard(r, depth) {
+    depth = depth || 0;
+    const { chain, prim } = rootTrigger(r);
+    const parts = [];
+    // 觸發來源
+    if (prim) {
+      const ce = prim.ceid ? 'CEID ' + prim.ceid + (ceidName(prim.ceid) ? '〔' + ceidName(prim.ceid) + '〕' : '') : '';
+      parts.push('<div class="run-row"><b>觸發來源</b><span>機台送來 ' + esc(prim.sf) + ' ' + esc(ce) + (prim.logic ? ' → 邏輯元件 <span class="mono">' + esc(prim.logic) + '</span>' : '') +
+        (prim.sml ? ' <button class="linkbtn" data-act="ctx" data-id="' + prim.sml.id + '">看 SML 原文</button>' : '') + '</span></div>');
+    }
+    else if (!r.parent) {
+      // 外部系統送來的 CMD REQUEST（例如派工系統的 PRE_RUN_CHECK）
+      const req = S.ev.find(x => x.src === 'CMD' && x.tag === r.name && x.dir === 'REQUEST' && Math.abs(x.ts - r.ts) <= 3000);
+      if (req) parts.push('<div class="run-row"><b>觸發來源</b><span>外部系統送來的 CMD REQUEST <button class="linkbtn mono" data-act="ctx" data-id="' + req.id + '">' + esc(req.tag) + ' ' + fmt(req.ts) + '</button></span></div>');
+    }
+    if (chain.length > 1 || r.callerComp) {
+      parts.push('<div class="run-row"><b>呼叫順序</b><span class="mono">' + (prim ? 'PrimaryIn → ' : '') +
+        chain.map(x => x === r ? '<b>' + esc(x.inst) + '</b>' : '<button class="linkbtn mono" data-act="ctx" data-id="' + x.lines[0].id + '">' + esc(x.inst) + '</button>').join(' → ') + '</span></div>');
+    }
+    // 服務呼叫
+    if (r.ws.length) {
+      parts.push('<div class="run-row"><b>服務呼叫</b><div>' + r.ws.map(w => '<div class="ws"><span class="mono">' + esc(w.method || w.comp) + '</span>' +
+        (w.svc ? ' <span class="muted">（' + esc(w.svc) + '）</span>' : '') + ' → <b' + (/^false$/i.test(w.ret) ? ' style="color:var(--c-fail)"' : '') + '>' + esc(w.ret || '?') + '</b>' +
+        w.outs.map(([k, v]) => '<div class="ws-out"><span class="mono muted">' + esc(k) + '</span> ' + esc(v) + '</div>').join('') + '</div>').join('') + '</div></div>');
+    }
+    if (r.msg) parts.push('<div class="run-row"><b>回報訊息</b><span>' + esc(r.msg) + '</span></div>');
+    // 判斷路徑
+    if (r.path.length) {
+      parts.push('<div class="run-row"><b>走過的元件</b><span class="path">' + r.path.map(c => {
+        const bad = BAD_COMP(c);
+        return '<span class="pc' + (bad ? ' bad' : '') + '">' + (bad ? '✕ ' : '') + esc(c) + '</span>';
+      }).join('<span class="muted"> → </span>') + '</span></div>');
+    }
+    // SECS 訊息
+    const secs = r.secs.filter(s => s.sml);
+    if (r.secs.length) {
+      parts.push('<div class="run-row"><b>SECS 訊息</b><div>' + (secs.length ? '<table class="mini"><tbody>' + secs.map(s => smlLine(s.sml, s.comp)).join('') + '</tbody></table>' : '') +
+        (r.secs.length > secs.length ? '<p class="muted small">' + (r.secs.length - secs.length) + ' 則在 SML log 裡找不到（SML 檔可能沒有涵蓋這段時間）：' +
+          esc(r.secs.filter(s => !s.sml).map(s => (s.out ? '送 ' : '收 ') + s.sf + ' TID=' + s.tid).join('、')) + '</p>' : '') + '</div></div>');
+    }
+    // 呼叫的其他劇本
+    if (r.children.length) {
+      parts.push('<div class="run-row"><b>呼叫的劇本</b><div>' + r.children.map(ch => '<div class="child">' + runBadge(ch.st) + ' <button class="linkbtn mono" data-act="runopen" data-run="' + ch.id + '">' + esc(ch.inst) + '</button>' +
+        ' <span class="muted">' + fmtDur(ch.dur) + (ch.msg ? '　' + esc(ch.msg.slice(0, 80)) : '') + '</span></div>').join('') + '</div></div>');
+    }
+    // 對應的 CMD
+    const names = new Set([r.name, ...r.children.map(c => c.name)]);
+    const mine = new Set([r, ...r.children]);
+    const cmds = S.ev.filter(x => x.src === 'CMD' && names.has(x.tag) && x.ts >= r.ts - 3000 && x.ts <= r.last + 3000 && runsForEvent(x).some(y => mine.has(y))).slice(0, 12);
+    if (cmds.length) {
+      parts.push('<div class="run-row"><b>對應的 CMD</b><table class="mini"><tbody>' + cmds.map(x => '<tr class="click" data-act="ctx" data-id="' + x.id + '"><td class="time">' + fmt(x.ts) + '</td><td>' +
+        catBadge(x.cat) + '</td><td class="mono nowrap">' + esc(x.tag) + '</td><td class="wrap">' + esc(x.title) + '</td></tr>').join('') + '</tbody></table></div>');
+    }
+    return '<div class="run st-' + r.st.k + '"' + (RUN_ST[r.st.k].color ? ' style="--st:' + RUN_ST[r.st.k].color + '"' : '') + '>' +
+      '<div class="run-head"><b class="mono">' + esc(r.inst) + '</b>' + runBadge(r.st) +
+      '<span class="muted">' + fmt(r.ts) + '　耗時 ' + fmtDur(r.dur) + (r.end ? '　結束於 ' + esc(r.end) : '') + '</span>' +
+      '<span class="spacer"></span><button class="btn small" data-act="runtl" data-run="' + r.id + '">看這次執行的 ' + r.lines.length + ' 行 Trace</button></div>' +
+      (r.st.why.length && r.st.k !== 'ok' ? '<p class="run-why">' + esc(r.st.why.join('；')) + '</p>' : '') +
+      parts.join('') + '</div>';
+  }
+
+  function runSection(e) {
+    if (e.src === 'TRACE' && !S.runOf.get(e.id)) return '';
+    const rs = runsForEvent(e);
+    let head, body;
+    if (e.src === 'CMD') head = '對應的 Trace 劇本';
+    else if (e.src === 'SML') head = e.tag === 'S6F11' ? 'EAP 怎麼處理這個事件（Trace）' : '送出或收到這則訊息的劇本（Trace）';
+    else head = '這一行屬於的劇本執行';
+    if (rs.length) body = rs.map(r => runCard(r)).join('');
+    else if (!S.traceSpans.length) body = '<p class="muted">沒有載入 Trace 檔。</p>';
+    else if (!covered(e.ts)) body = '<p class="muted">這段時間沒有 Trace 檔（目前的 Trace 只涵蓋 ' + S.traceSpans.map(([a, b]) => fmtRange(a, b)).join('、') + '）。可以用「看前後 30 秒」看同時間的 SML。</p>';
+    else body = '<p class="muted">找不到對應的劇本。</p>';
+    return '<div class="runs"><h4>' + head + '</h4>' + body + '</div>';
+  }
+
+  /* ================= 搬運指令（TransferJob） =================
+     搬入：CEID 87501（料已移走）→ DEMAND_PROD → LoadPortDemandProd（帶機台、Port）→ 回傳 TransferJobID
+     搬出：CEID 87589（可以卸盒）→ TAKE_OUT_FOUP → LoadPortDemandTakeOutFOUP（帶機台、Port、盒號）→ 回傳 TransferJobID
+     TransferJobID = 盒號(8) + 產生時間 yyyyMMddHHmmss + 2 碼
+     來源：有 Trace 用劇本的服務呼叫（最完整）；沒有 Trace 的時段用 CMD 的 REPORT_MSG（EAP_DEMAND_PROD / EAP_TAKEOUT_FOUP）
+     到達：之後第一次讀到這個盒號（CMD GET_LOT_INFO，或 SML CEID 87532/87561）；移走：SML CEID 87501 帶這個盒號 */
+
+  function buildJobs() {
+    const jobs = [];
+    const g = (t, re) => (t.match(re) || [])[1];
+    for (const r of S.runs) {
+      const w = r.ws.find(x => /^LoadPortDemand(Prod|TakeOutFOUP)$/.test(x.method));
+      if (!w) continue;
+      const t = w.ev.text, pre = t.split('產生PD變數')[0];
+      const id = (w.outs.find(o => o[0] === 'out_TransferJobID') || [])[1] || '';
+      const msg = (w.outs.find(o => o[0] === 'out_Message') || [])[1] || r.msg || '';
+      jobs.push({ kind: /Prod$/.test(w.method) ? 'in' : 'out', src: 'TRACE', ts: w.ev.ts, ev: w.ev, run: r,
+        eqp: g(pre, /in_EQPName, 型態: \w+, 值: "([^"]*)"/) || '', port: g(pre, /in_PortID, 型態: \w+, 值: "([^"]*)"/) || '',
+        foup: g(pre, /in_FoupID, 型態: \w+, 值: "([^"]*)"/) || (id ? id.slice(0, 8) : ''), id, ok: /^true$/i.test(w.ret), msg: id ? '' : msg,
+        trig: r.prim || (r.parent && rootTrigger(r).prim) || null });
+    }
+    // 沒有 Trace 的時段：用 CMD 的回報補上
+    for (const e of S.ev) {
+      if (e.src !== 'CMD' || e.tag !== 'REPORT_MSG') continue;
+      const m = e.title.match(/^EAP_(DEMAND_PROD|TAKEOUT_FOUP)\s+(.*)$/);
+      if (!m) continue;
+      const kind = m[1] === 'DEMAND_PROD' ? 'in' : 'out', id = g(m[2], /TransferJobID_(\w+)/) || '';
+      if (jobs.some(j => j.kind === kind && (id ? j.id === id : Math.abs(j.ts - e.ts) < 5000))) continue;
+      jobs.push({ kind, src: 'CMD', ts: e.ts, ev: e, eqp: g(m[2], /EQP:(\w+)/) || (e.eqp || ''), port: g(m[2], /Port:(\w+)/) || (e.port ? 'P0' + e.port : ''),
+        foup: id ? id.slice(0, 8) : '', id, ok: e.cat !== 'fail' && !!id, msg: id ? '' : m[2], trig: null });
+    }
+    jobs.sort((a, b) => a.ts - b.ts);
+    const s6 = S.ev.filter(e => e.src === 'SML' && e.tag === 'S6F11' && /^(87501|87532|87561)$/.test(e.ceid));
+    for (const j of jobs) {
+      j.lot = '';
+      if (!j.foup) {
+        // 產生失敗的搬出指令沒有盒號：對到同機台、在這之前最後有紀錄的批號（10 分鐘內）
+        // 例如作業結束後要退盒，或進站失敗（RUN_FAIL）後要退盒
+        if (j.kind === 'out') {
+          let best = null, bt = j.ts - 10 * MIN;
+          for (const L of S.lots) {
+            if (j.eqp && L.eqps.size && !L.eqps.has(j.eqp)) continue;
+            let t = -Infinity;
+            for (const e of L.events) if (e.ts <= j.ts + 3000 && e.ts > t) t = e.ts;
+            if (t > bt) { bt = t; best = L; }
+          }
+          if (best) j.lot = best.lot;
+        }
+        continue;
+      }
+      const near = e => e.ts > j.ts && e.ts - j.ts < 30 * MIN;
+      if (j.kind === 'in') {
+        const a = s6.find(e => near(e) && (e.ceid === '87532' || e.ceid === '87561') && e.text.includes("'" + j.foup + "'")) ||
+          S.ev.find(e => near(e) && e.src === 'CMD' && e.tag === 'GET_LOT_INFO' && e.cassette === j.foup);
+        if (a) j.done = a;
+      } else {
+        const rm = s6.find(e => near(e) && e.ceid === '87501' && e.text.includes("'" + j.foup + "'"));
+        if (rm) j.done = rm;
+      }
+      // 同一個盒號、時間最接近的批號（CMD 可能比 Trace 早結束，所以容許到最後一筆紀錄後 2 小時）
+      const cands = S.lots.filter(L => L.cassettes.has(j.foup) && j.ts >= L.first - 30 * MIN && j.ts <= L.last + 2 * HOUR);
+      cands.sort((a, b) => Math.abs(a.first - j.ts) - Math.abs(b.first - j.ts));
+      if (cands.length) j.lot = cands[0].lot;
+    }
+    return jobs;
+  }
+
+  /* ================= 機台與 Port 狀態（SET_PORT_INFO） =================
+     EAP 用 S1F3 問機台，再用 SetPortInfo 回報：連線狀態、每個 Port 的 IDLE/BUSY、存取模式 AUTO（天車）/ MANUAL（人工）
+     沒有 Trace 的時段，用要貨失敗訊息裡的 Conn_Status / Port_Status / Access_Mode 補上 */
+
+  function buildPorts() {
+    const recs = [];
+    const g = (t, n) => (t.match(new RegExp(n + ', 型態: \\w+, 值: "([^"]*)"')) || [])[1] || '';
+    for (const r of S.runs) {
+      for (const e of r.lines) {
+        if (!/呼叫的方法名稱: SetPortInfo/.test(e.text)) continue;
+        const t = e.text.split('產生PD變數')[0];
+        const rt = rootTrigger(r), root = { prim: rt.prim, name: rt.chain[0].name, callerComp: rt.chain[0].callerComp };
+        recs.push({ ts: e.ts, ev: e, src: 'TRACE', eqp: g(t, 'eqpName'), port: g(t, 'portId'), conn: g(t, 'connStatus'),
+          status: g(t, 'portIdStatus'), access: g(t, 'portAccessMode'),
+          why: root.prim ? 'CEID ' + root.prim.ceid + (ceidName(root.prim.ceid) ? ' ' + ceidName(root.prim.ceid) : '') : root.name !== 'SET_PORT_INFO' ? root.name : (root.callerComp || '定時更新') });
+      }
+    }
+    for (const j of S.jobs || []) {
+      if (j.src !== 'CMD' || !j.msg) continue;
+      const m = j.msg.match(/Conn_Status:(\w*)\s*\|\s*Port_Status:(\w*)\s*\|\s*Access_Mode:(\w*)/);
+      if (m) recs.push({ ts: j.ts, ev: j.ev, src: 'CMD', eqp: j.eqp, port: j.port, conn: m[1], status: m[2], access: m[3], why: '要貨失敗訊息' });
+    }
+    recs.sort((a, b) => a.ts - b.ts);
+    // 只留「有變化」的紀錄，另外記下每個機台、Port 的全部紀錄供查詢
+    const last = new Map(), changes = [];
+    for (const x of recs) {
+      const k = x.eqp + '|' + x.port, p = last.get(k);
+      // HeartBeat 斷線時只知道連線狀態，Port 狀態和存取模式是劇本預設值，沿用前一筆
+      if (x.why === 'HeartBeat') { x.why = 'HeartBeat（連線檢查）'; if (p) { x.status = p.status; x.access = p.access; } }
+      x.changed = !p ? [] : ['conn', 'status', 'access'].filter(f => p[f] !== x[f]);
+      if (!p || x.changed.length) changes.push(x);
+      last.set(k, x);
+    }
+    return { recs, changes, last };
+  }
+
+  // 某時間點某機台（Port）的存取模式：取之前 12 小時內最近一筆；沒有的話取之後 1 小時內最早一筆
+  function accessAt(eqp, port, ts) {
+    let before = null, after = null;
+    for (const x of (S.ports || { recs: [] }).recs) {
+      if (x.eqp !== eqp || (port && x.port !== port) || !MODE_TXT[x.access] || /HeartBeat/.test(x.why)) continue;
+      if (x.ts <= ts + 5000) { if (ts - x.ts <= 12 * HOUR && (!before || x.ts >= before.ts)) before = x; }
+      else if (x.ts - ts <= 3 * HOUR && (!after || x.ts < after.ts)) after = x;
+    }
+    return before || after;
+  }
+
+  const MODE_TXT = { AUTO: '天車', MANUAL: '人工' };
+  function modeBadge(m) {
+    if (!m) return '<span class="muted">—</span>';
+    return flowBadge(m.kind === 'AUTO' ? 'auto' : 'manual', MODE_TXT[m.kind]);
+  }
+
+  function markModes() {
+    for (const j of S.jobs) {
+      const x = accessAt(j.eqp, j.port, j.ts);
+      j.mode = x ? { kind: x.access } : null;
+    }
+    for (const L of S.lots) {
+      L.mode = null;
+      const inJob = S.jobs.find(j => j.lot === L.lot && j.kind === 'in' && j.ok && j.done);
+      if (inJob) { L.mode = { kind: 'AUTO', why: '有搬入指令 ' + inJob.id + '，盒子在指令產生後 ' + fmtDur(inJob.done.ts - inJob.ts) + ' 到達' }; continue; }
+      const eqp = [...L.eqps][0], port = [...L.ports][0];
+      const t = L.mvin != null ? L.mvin : L.first;
+      const x = eqp && (accessAt(eqp, port ? 'P0' + port : '', t) || accessAt(eqp, '', t));
+      if (x && MODE_TXT[x.access]) L.mode = { kind: x.access, why: '依 ' + fmt(x.ts, false) + ' ' + x.port + ' 的存取模式 ' + x.access + (x.access === 'MANUAL' ? '，前面沒有成功的搬入指令' : '') };
+    }
+  }
+
+  function viewPorts() {
+    const P = S.ports || { changes: [], last: new Map() };
+    if (!P.recs || !P.recs.length) return '<div class="card"><h2>機台與 Port 狀態</h2><div class="empty">沒有 SET_PORT_INFO 紀錄（需要 Trace，或 CMD 的要貨失敗訊息）</div></div>';
+    const cur = [...P.last.values()].sort((a, b) => (a.eqp + a.port).localeCompare(b.eqp + b.port));
+    const curRows = cur.map(x => '<tr><td class="mono">' + esc(x.eqp) + '</td><td>' + esc(x.port) + '</td><td class="mono">' + esc(x.conn) + '</td><td>' + esc(x.status) + '</td>' +
+      '<td>' + esc(x.access) + ' ' + (MODE_TXT[x.access] ? modeBadge({ kind: x.access }) : '') + '</td><td class="time"><button class="linkbtn" data-act="ctx" data-id="' + x.ev.id + '">' + fmt(x.ts, false) + '</button></td></tr>').join('');
+    const hl = (x, f) => x.changed.includes(f) ? '<b>' + esc(x[f]) + '</b>' : esc(x[f]);
+    const chRows = P.changes.map(x => '<tr><td class="time"><button class="linkbtn" data-act="ctx" data-id="' + x.ev.id + '">' + fmt(x.ts, false) + '</button></td>' +
+      '<td class="mono">' + esc(x.eqp) + '</td><td>' + esc(x.port) + '</td><td class="mono">' + hl(x, 'conn') + '</td><td>' + hl(x, 'status') + '</td><td>' + hl(x, 'access') + '</td>' +
+      '<td>' + (x.changed.length ? '變更：' + x.changed.map(f => ({ conn: '連線', status: 'Port 狀態', access: '存取模式' })[f]).join('、') : '<span class="muted">第一筆</span>') + '</td>' +
+      '<td class="muted">' + esc(x.why) + '</td><td>' + srcTag(x.src) + '</td></tr>').join('');
+    return '<div class="card"><h2>機台與 Port 狀態</h2><p class="desc">來自 SET_PORT_INFO：EAP 用 S1F3 問機台後回報給系統。' +
+      '存取模式 <b>AUTO</b> = 天車上下貨，<b>MANUAL</b> = 人工上下貨。自動派工要同時符合：連線 ONLINE_REMOTE、Port IDLE、存取模式 AUTO、派工系統（RTD）這台機台設成 AUTO 且有登記這個 Port。' +
+      '沒有 Trace 的時段用要貨失敗訊息裡的狀態補上。</p>' +
+      '<h3>最後狀態</h3><div class="tbl-wrap"><table><thead><tr><th>機台</th><th>Port</th><th>連線</th><th>Port 狀態</th><th>存取模式</th><th>時間</th></tr></thead><tbody>' + curRows + '</tbody></table></div>' +
+      '<h3>狀態變化（只列有改變的時間點，粗體是變動的欄位）</h3><div class="tbl-wrap"><table><thead><tr><th>時間</th><th>機台</th><th>Port</th><th>連線</th><th>Port 狀態</th><th>存取模式</th><th>變更</th><th>觸發</th><th>來源</th></tr></thead><tbody>' + chRows + '</tbody></table></div></div>';
+  }
+
+  /* ================= GB 全域變數（EAP 記住的狀態） =================
+     Trace 條件式的運算結果「設定 GB[名稱] = "值"」。PortA_xxx = P01、PortB_xxx = P02（C、D 依序）。
+     MVIN 時把 MES 的批號資料寫進 PortX_*，機台事件（PrimaryIn）時讀出來用，盒子移走後清成 0。 */
+  const GB_KEY = ['LOTID', 'CASSETTEID', 'PortState', 'Scenario_Next_Index', 'RECIPE', 'WAFERSLOT', 'DEVICE', 'LOTOPER'];
+  const GB_NOISE = /^(RTHM_|LT_LotID$)/;
+
+  function buildGB() {
+    const fileEqp = {};
+    ((S.ports || {}).recs || []).forEach(x => { if (x.src === 'TRACE' && x.eqp && !fileEqp[x.ev.file]) fileEqp[x.ev.file] = x.eqp; });
+    const recs = [], cur = new Map();
+    for (const e of S.ev) {
+      if (e.src !== 'TRACE' || e.text.indexOf('設定 GB[') < 0) continue;
+      for (const m of e.text.matchAll(/設定 GB\[(\w+)\] = "([^"]*)"/g)) {
+        const name = m[1], val = m[2];
+        if (/_MACH_NAME$/.test(name) && val && val !== '0' && !fileEqp[e.file]) fileEqp[e.file] = val;
+        const eqp = fileEqp[e.file] || '';
+        const pm = name.match(/^(?:TestSch_)?Port([A-D])_(.+)$/);
+        const k = eqp + '|' + name, prev = cur.get(k);
+        cur.set(k, val);
+        const run = S.runOf.get(e.id);
+        recs.push({ ts: e.ts, ev: e, eqp, port: pm ? 'P0' + (pm[1].charCodeAt(0) - 64) : '', field: pm ? pm[2] : name, name, val, prev, changed: prev !== val,
+          scen: run ? run.name : e.tag, run });
+      }
+    }
+    // 同一次劇本執行對同一個 Port 的變更合成一筆
+    const changes = [];
+    for (const r of recs) {
+      if (!r.changed) continue;
+      const gk = (r.run ? 'r' + r.run.id : 'e' + r.ev.id) + '|' + r.eqp + '|' + (r.port || (GB_NOISE.test(r.name) ? 'noise' : 'global'));
+      let c = changes.length && changes[changes.length - 1].gk === gk ? changes[changes.length - 1] : null;
+      if (!c) { c = { gk, ts: r.ts, ev: r.ev, eqp: r.eqp, port: r.port, noise: !r.port && GB_NOISE.test(r.name), scen: r.scen, run: r.run, items: [] }; changes.push(c); }
+      const old = c.items.find(x => x.field === r.field);
+      if (old) old.val = r.val; else c.items.push({ field: r.field, prev: r.prev, val: r.val });
+    }
+    for (const c of changes) {
+      c.items.sort((a, b) => (GB_KEY.indexOf(a.field) + 1 || 99) - (GB_KEY.indexOf(b.field) + 1 || 99));
+      const lot = c.items.find(x => x.field === 'LOTID');
+      c.lot = lot && lot.val && lot.val !== '0' ? lot.val : '';
+      // 批號被清成 0（盒子移走）
+      c.clear = !!(c.port && lot && !c.lot && ((lot.prev && lot.prev !== '0') || c.items.some(x => x.field === 'PortState' && x.val === 'MATERIAL_REMOVED')));
+    }
+    return { recs, changes };
+  }
+
+  /* GB 變數沒清掉的檢查（機故、異常結束後 PortX_* 沒有被清成 0，下一批會被當成上一批）：
+     1. 寫入新批號時，Port 上還記著另一批（上一批沒清掉）
+     2. 盒子到達 Port（MATERIAL_ARRIVED）時，Port 上還記著上一批
+     3. CMD 對某批做作業開始／結束、出站、退盒等動作時，EAP 記的 Port 批號是另一批 */
+  const GB_CMD_TAGS = new Set(['JOB_STATUS', 'MVOUT', 'WAFER_COUNT', 'E142_OTHER_INFO_INSERT', 'TAKE_OUT_FOUP', 'RUN_FAIL', 'CASSETTE_FUNCTION', 'EQP_MSG']);
+  function gbIssues(recs) {
+    const issues = [], st = new Map();
+    const cmd = S.ev.filter(e => e.src === 'CMD' && e.lot && e.port && GB_CMD_TAGS.has(e.tag) && covered(e.ts));
+    const items = recs.map(r => ({ ts: r.ts, r })).concat(cmd.map(e => ({ ts: e.ts, e }))).sort((a, b) => a.ts - b.ts);
+    const seen = new Set();
+    const lotOf = (eqp, port) => st.get(eqp + '|Port' + String.fromCharCode(64 + +port.replace(/\D/g, '')) + '_LOTID');
+    const empty = v => !v || v === '0';
+    for (const it of items) {
+      if (it.r) {
+        const r = it.r;
+        if (r.port && r.field === 'LOTID' && !empty(r.val)) {
+          const cur = st.get(r.eqp + '|' + r.name);
+          if (!empty(cur) && cur !== r.val) issues.push({ kind: 'overwrite', ts: r.ts, ev: r.ev, eqp: r.eqp, port: r.port, old: cur, lot: r.val, scen: r.scen,
+            text: '寫入新批號 ' + r.val + ' 時，' + r.port + ' 上還記著 ' + cur + '（上一批沒清掉）' });
+        }
+        if (r.port && r.field === 'PortState' && r.val === 'MATERIAL_ARRIVED') {
+          const cur = lotOf(r.eqp, r.port);
+          if (!empty(cur)) issues.push({ kind: 'arrive', ts: r.ts, ev: r.ev, eqp: r.eqp, port: r.port, old: cur, lot: '', scen: r.scen,
+            text: '盒子放上 ' + r.port + ' 時，EAP 還記著上一批 ' + cur + '（盒子移走時沒清掉）' });
+        }
+        st.set(r.eqp + '|' + r.name, r.val);
+      } else {
+        const e = it.e, L = S.lots.find(x => x.lot === e.lot);
+        const eqp = e.eqp || (L && [...L.eqps][0]) || '';
+        const cur = lotOf(eqp, String(e.port));
+        if (empty(cur) || cur === e.lot) continue;
+        const k = eqp + e.port + e.lot + cur;
+        const old = issues.find(x => x.key === k);
+        if (old) { old.n++; continue; }
+        issues.push({ kind: 'mismatch', key: k, n: 1, ts: e.ts, ev: e, eqp, port: 'P0' + e.port, old: cur, lot: e.lot, scen: e.tag,
+          text: 'CMD 對 ' + e.lot + ' 做 ' + e.tag + (e.data && e.data.JOB_STATUS ? ' ' + e.data.JOB_STATUS : '') + '，但 EAP 記的 P0' + e.port + ' 批號是 ' + cur });
+      }
+    }
+    return issues;
+  }
+
+  function gbIssueTable(list) {
+    const K = { overwrite: '上一批沒清掉', arrive: '到站時沒清掉', mismatch: '批號不一致' };
+    return '<div class="tbl-wrap"><table class="mini"><thead><tr><th>時間</th><th>機台</th><th>Port</th><th>類型</th><th>說明</th><th>相關批號</th></tr></thead><tbody>' +
+      list.map(i => '<tr class="click" data-act="ctx" data-id="' + i.ev.id + '"><td class="time">' + fmt(i.ts, false) + '</td><td class="mono">' + esc(i.eqp) + '</td><td>' + esc(i.port) + '</td>' +
+        '<td>' + flowBadge('missing', K[i.kind]) + '</td><td class="wrap">' + esc(i.text) + (i.n > 1 ? '（共 ' + i.n + ' 筆）' : '') + '</td>' +
+        '<td class="nowrap">' + [i.old, i.lot].filter(Boolean).map(l => '<button class="linkbtn mono" data-act="openlot" data-lot="' + esc(l) + '">' + esc(l) + '</button>').join(' ') + '</td></tr>').join('') +
+      '</tbody></table></div>';
+  }
+
+  function gbItems(c, max) {
+    let show = c.items.filter(x => GB_KEY.includes(x.field) || !c.port).slice(0, max);
+    if (!show.length) show = c.items.slice(0, 4);
+    const rest = c.items.length - show.length;
+    const one = x => '<span class="gbv"><b>' + esc(x.field) + '</b> ' + (x.prev != null ? '<s class="muted">' + esc(x.prev || '空') + '</s> → ' : '') + esc(x.val || '空') + '</span>';
+    return show.map(one).join(' ') + (rest > 0 ? ' <details class="inline"><summary class="muted small">另外 ' + rest + ' 個欄位</summary>' + c.items.filter(x => !show.includes(x)).map(one).join(' ') + '</details>' : '');
+  }
+
+  function viewGB() {
+    const G = S.gb || { changes: [] };
+    if (!G.changes.length) return '<div class="card"><h2>EAP 記錄的 Port 狀態（GB 全域變數）</h2><div class="empty">沒有 GB 變數紀錄（需要 Trace）</div></div>';
+    const portCh = G.changes.filter(c => c.port), glob = G.changes.filter(c => !c.port && !c.noise), noise = G.changes.filter(c => c.noise);
+    const iss = G.issues || [];
+    const issueBox = '<div class="flow" id="gbcheck"><div class="flow-head"><h3>GB 變數檢查　<span class="muted">上一批的批號／盒號有沒有清掉</span></h3>' +
+      (iss.length ? flowBadge('missing', iss.length + ' 個問題') : flowBadge('ok', '沒有發現問題')) + '</div>' +
+      (iss.length ? gbIssueTable(iss) : '') +
+      '<p class="muted small">檢查三件事：① MVIN 寫入新批號時 Port 上是否還記著別批 ② 盒子放上 Port（MATERIAL_ARRIVED）時是否還記著上一批 ③ CMD 對某批做作業開始／結束、出站、退盒時，EAP 記的 Port 批號是否是同一批。' +
+      '機故或異常結束後 PortX_* 沒清成 0，EAP 收到機台事件時會用錯批號，後面那批就可能失敗。只檢查有 Trace 的時段。</p></div>';
+    const row = c => '<tr class="click" data-act="ctx" data-id="' + c.ev.id + '"><td class="time">' + fmt(c.ts, false) + '</td><td class="mono">' + esc(c.eqp || '—') + '</td>' +
+      (c.port !== undefined ? '<td>' + esc(c.port || '—') + '</td>' : '') +
+      '<td class="mono small">' + (c.run ? '<button class="linkbtn" data-act="runopen" data-run="' + c.run.id + '">' + esc(c.scen) + '</button>' : esc(c.scen)) + '</td>' +
+      '<td class="wrap">' + (c.clear ? flowBadge('before', '清掉批號（盒子離開 Port）') + ' ' : c.lot ? flowBadge('ok', '寫入批號 ' + c.lot) + ' ' : '') + gbItems(c, 8) + '</td></tr>';
+    const head = '<thead><tr><th>時間</th><th>機台</th><th>Port</th><th>哪個劇本改的</th><th>變更（舊值 → 新值）</th></tr></thead>';
+    return '<div class="card"><h2>EAP 記錄的 Port 狀態（GB 全域變數）</h2><p class="desc">GB 是 EAP 所有劇本共用的全域變數，只在 Trace 看得到。MVIN 時把 MES 的批號資料寫進 PortA_*（P01）、PortB_*（P02），' +
+      '之後收到機台事件時用它知道 Port 上是哪一批，盒子移走後清成 0。這裡只列出值有改變的時間點，同一次劇本執行的變更合成一列；粗體是欄位名稱，刪除線是舊值。</p>' + issueBox +
+      '<h3>每個 Port</h3><div class="tbl-wrap"><table>' + head + '<tbody>' + portCh.map(row).join('') + '</tbody></table></div>' +
+      (glob.length ? '<h3>其他全域狀態（連線、警報、功能開關等）</h3><div class="tbl-wrap"><table>' + head + '<tbody>' + glob.map(row).join('') + '</tbody></table></div>' : '') +
+      (noise.length ? '<details class="scan-detail"><summary>燈號（RTHM_LightTower、LT_LotID）' + noise.length + ' 次變化</summary><div class="tbl-wrap"><table>' + head + '<tbody>' + noise.map(row).join('') + '</tbody></table></div></details>' : '') + '</div>';
+  }
+
+  // 批號頁：EAP 什麼時候把這批寫進哪個 Port、記錄的內容、什麼時候清掉
+  function gbCard(L) {
+    const ch = (S.gb || { changes: [] }).changes.filter(c => c.port);
+    const sets = ch.filter(c => c.lot === L.lot);
+    const iss = ((S.gb || {}).issues || []).filter(i => i.lot === L.lot || i.old === L.lot);
+    const issHtml = iss.length ? '<div class="flow-warn"><b style="color:var(--c-fail)">⚠ GB 變數有問題</b>' + gbIssueTable(iss) + '</div>' : '';
+    if (!sets.length) return iss.length ? '<div class="flow"><div class="flow-head"><h3>EAP 記錄的 Port 資料</h3></div>' + issHtml + '</div>' : '';
+    const out = sets.map(s => {
+      const after = ch.filter(c => c.eqp === s.eqp && c.port === s.port && c.ts >= s.ts && (c === s || c.ts > s.ts));
+      const end = after.find(c => c !== s && (c.clear || (c.lot && c.lot !== L.lot)));
+      const during = after.filter(c => !end || c.ts < end.ts || c === end);
+      const val = f => { let v = ''; during.filter(c => c !== end).forEach(c => c.items.forEach(x => { if (x.field === f && x.val && x.val !== '0') v = x.val; })); return v; };
+      const box = val('CASSETTEID'), rcp = val('RECIPE');
+      const boxOk = !box || L.cassettes.has(box), rcpOk = !rcp || !L.recipe || L.recipe.indexOf(rcp) === 0 || rcp.indexOf(L.recipe) === 0;
+      const states = during.flatMap(c => c.items.filter(x => x.field === 'PortState' || x.field === 'Scenario_Next_Index').map(x => ({ c, x })));
+      return '<div class="small" style="margin:6px 0"><b>' + esc(s.eqp) + ' ' + esc(s.port) + '</b>　' +
+        '寫入 <button class="linkbtn" data-act="ctx" data-id="' + s.ev.id + '">' + fmt(s.ts, false).slice(-8) + '</button>（' + esc(s.scen) + '）　' +
+        (end ? '清掉 <button class="linkbtn" data-act="ctx" data-id="' + end.ev.id + '">' + fmt(end.ts, false).slice(-8) + '</button>（' + esc(end.scen) + '）' : '<span class="muted">log 結束前沒有清掉</span>') + '</div>' +
+        '<div class="kv">' + [['盒號', box, boxOk], ['Recipe', rcp, rcpOk], ['片數', val('WAFERSLOT')], ['站別', val('LOTOPER')], ['產品', val('DEVICE')], ['PID', val('PID')]]
+          .filter(x => x[1]).map(([k, v, ok]) => '<span><b>' + k + '</b>' + esc(v) + (ok === false ? ' <b style="color:var(--c-fail)">⚠ 和 CMD 不一致</b>' : '') + '</span>').join('') + '</div>' +
+        (states.length ? '<p class="small">Port 狀態變化：' + states.map(({ c, x }) => '<button class="linkbtn" data-act="ctx" data-id="' + c.ev.id + '">' + fmt(c.ts, false).slice(-8) + '</button> ' +
+          esc(x.field === 'PortState' ? x.val : '下一步 ' + x.val)).join(' → ') + '</p>' : '');
+    }).join('');
+    return '<div class="flow"><div class="flow-head"><h3>EAP 記錄的 Port 資料　<span class="muted">Trace 的 GB 全域變數</span></h3>' +
+      (iss.length ? flowBadge('missing', iss.length + ' 個問題') : flowBadge('ok', '沒有殘留上一批')) + '</div>' + issHtml + out +
+      '<p class="muted small">EAP 收到機台事件時，是用這裡記錄的批號判斷 Port 上是哪一批；盒號或 Recipe 和 CMD 不一致時會標出來。</p></div>';
+  }
+
+  function jobRows(list, withLot) {
+    return list.map(j => {
+      const st = j.ok ? (j.done ? 'ok' : 'pending') : 'missing';
+      const stText = j.ok ? (j.done ? (j.kind === 'in' ? '已到達' : '已移走') : '後續沒有紀錄') : '產生失敗';
+      return '<tr><td class="nowrap">' + (j.kind === 'in' ? '⇣ 搬入' : '⇡ 搬出') + '</td><td class="mono">' + esc(j.eqp) + '</td><td>' + esc(j.port || '—') + '</td>' +
+        '<td class="nowrap">' + (j.mode ? esc(j.mode.kind) : '<span class="muted">—</span>') + '</td>' +
+        '<td class="time">' + (j.trig ? '<button class="linkbtn" data-act="ctx" data-id="' + (j.trig.sml ? j.trig.sml.id : j.trig.ev.id) + '">' + fmt(j.trig.ts, false).slice(-8) + '</button> <span class="muted">CEID ' + esc(j.trig.ceid || '') + '</span>' : '<span class="muted">—</span>') + '</td>' +
+        '<td class="time nowrap"><button class="linkbtn" data-act="ctx" data-id="' + j.ev.id + '">' + (withLot ? fmt(j.ts, false) : fmt(j.ts, false).slice(-8)) + '</button>' + (j.trig ? ' <span class="muted">+' + fmtDur(j.ts - j.trig.ts) + '</span>' : '') + '</td>' +
+        '<td class="mono">' + (j.foup ? '<button class="linkbtn mono" data-act="lottl" data-lot="' + esc(j.foup) + '">' + esc(j.foup) + '</button>' : '—') + '</td>' +
+        (withLot ? '<td class="mono">' + (j.lot ? '<button class="linkbtn mono" data-act="openlot" data-lot="' + esc(j.lot) + '">' + esc(j.lot) + '</button>' : '—') + '</td>' : '') +
+        '<td class="mono small">' + esc(j.id || '—') + '</td>' +
+        '<td class="nowrap">' + flowBadge(st, stText) + (j.done ? ' <button class="linkbtn" data-act="ctx" data-id="' + j.done.id + '">' + fmt(j.done.ts, false).slice(-8) + '</button> <span class="muted">' + fmtDur(j.done.ts - j.ts) + '</span>' : '') +
+        (j.msg ? '<div class="muted small wrapmsg" title="' + esc(j.msg) + '">' + esc(j.msg.split('|')[0].replace(/^EQP:\w+,?\s*/, '').replace(/,\s*Conn_Status:.*$/, '').trim().slice(0, 80)) + '</div>' : '') + '</td>' +
+        '<td>' + (j.src === 'TRACE' ? '<button class="linkbtn" data-act="runopen" data-run="' + j.run.id + '">劇本</button>' : '<span class="muted">CMD</span>') + '</td></tr>';
+    }).join('');
+  }
+  const JOB_HEAD = (withLot) => '<thead><tr><th>種類</th><th>機台</th><th>Port</th><th title="當時 Port 的存取模式（SET_PORT_INFO）">存取模式</th><th>觸發</th><th>指令產生</th><th>盒號</th>' + (withLot ? '<th>批號</th>' : '') +
+    '<th>TransferJobID</th><th>結果（到達／移走時間、花多久）</th><th>來源</th></tr></thead>';
+
+  function viewTransfer() {
+    const jobs = S.jobs || [];
+    const n = k => jobs.filter(k).length;
+    const tiles = [['搬入指令', n(j => j.kind === 'in')], ['搬出指令', n(j => j.kind === 'out')], ['產生失敗', n(j => !j.ok)],
+      ['平均搬入時間', (() => { const d = jobs.filter(j => j.kind === 'in' && j.done).map(j => j.done.ts - j.ts); return d.length ? fmtDur(Math.round(d.reduce((a, b) => a + b, 0) / d.length)) : '—'; })()]]
+      .map(([k, v]) => '<div class="tile static"><div class="k">' + k + '</div><div class="v">' + (typeof v === 'number' ? num(v) : v) + '</div></div>').join('');
+    return '<div class="card"><h2>搬運指令</h2><p class="desc">EAP 向派工系統（RTD）要求搬入或搬出盒子的紀錄。' +
+      '搬入：機台報「料已移走」（CEID 87501）後，DEMAND_PROD 呼叫 LoadPortDemandProd；搬出：機台報「可以卸盒」（CEID 87589）後，TAKE_OUT_FOUP 呼叫 LoadPortDemandTakeOutFOUP。' +
+      '成功會回傳 TransferJobID（盒號 + 產生時間）。有 Trace 的時段資料最完整；沒有 Trace 時改用 CMD 的回報，沒有觸發時間。</p>' +
+      '<div class="tiles">' + tiles + '</div>' +
+      (jobs.length ? '<div class="tbl-wrap"><table>' + JOB_HEAD(true) + '<tbody>' + jobRows(jobs, true) + '</tbody></table></div>' : '<div class="empty">沒有搬運指令紀錄</div>') + '</div>' +
+      viewPorts() + viewGB();
+  }
+
+  function jobCard(L) {
+    const jobs = (S.jobs || []).filter(j => j.lot === L.lot);
+    if (!jobs.length) return '';
+    return '<div class="flow"><div class="flow-head"><h3>搬運指令　<span class="muted">這個批號的盒子被要求搬入或搬出的紀錄</span></h3></div>' +
+      '<div class="tbl-wrap"><table>' + JOB_HEAD(false) + '<tbody>' + jobRows(jobs, false) + '</tbody></table></div></div>';
+  }
+
+  /* ================= 劇本耗時 ================= */
+
+  function viewScenario() {
+    const q = S.scenView.q.trim().toLowerCase();
+    const key = S.scenView.sort;
+    const list = S.scen.filter(s => s.n && (!q || s.tag.toLowerCase().includes(q)))
+      .sort((a, b) => key === 'n' ? b.n - a.n : key === 'avg' ? b.avg - a.avg : key === 'issue' ? (b.timeout + b.warn + b.error) - (a.timeout + a.warn + a.error) : b.max - a.max);
+    const top = Math.max(1, ...list.map(s => s.max));
+    const rows = list.map(s => '<tr><td class="mono"><b>' + esc(s.tag) + '</b></td><td class="num">' + num(s.n) + '</td>' +
+      '<td class="num">' + fmtDur(s.avg) + '</td><td class="num">' + fmtDur(s.p95) + '</td>' +
+      '<td><div class="bar-cell"><i style="width:' + Math.max(2, (s.max / top) * 140) + 'px"></i><span class="num">' + fmtDur(s.max) + '</span></div></td>' +
+      '<td class="time"><button class="linkbtn" data-act="ctx" data-id="' + s.maxEv.id + '">' + fmt(s.maxEv.ts, false) + '</button></td>' +
+      '<td class="num">' + (s.timeout || '') + '</td><td class="num">' + (s.warn || '') + '</td><td class="num">' + (s.error || '') + '</td></tr>').join('');
+    const sortOpts = [['max', '最長耗時'], ['avg', '平均耗時'], ['n', '執行次數'], ['issue', '逾時 / WARN / ERROR 數']]
+      .map(([v, l]) => '<option value="' + v + '"' + (key === v ? ' selected' : '') + '>' + l + '</option>').join('');
+    return '<div class="card"><h2>劇本耗時</h2><p class="desc">從 Trace 的「執行劇本流程總共耗時」統計每個劇本的執行時間，找出偏慢或常出問題的流程。點「最長發生於」可看當時前後發生的事。</p>' +
+      '<div class="filters"><input type="search" id="scenQ" placeholder="搜尋劇本名稱…" value="' + esc(S.scenView.q) + '">' +
+      '<label>排序 <select id="scenSort">' + sortOpts + '</select></label></div>' +
+      (list.length ? '<div class="tbl-wrap"><table><thead><tr><th>劇本</th><th class="num">次數</th><th class="num">平均</th><th class="num">P95</th><th>最長</th><th>最長發生於</th>' +
+        '<th class="num">逾時</th><th class="num">WARN</th><th class="num">ERROR</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+        : '<div class="empty">沒有劇本耗時資料（需要 Trace log）</div>') + '</div>' + viewCeid();
+  }
+
+  // CEID 對照表：SML 出現過的 CEID + 字典檔 + Trace 自動對應
+  function viewCeid() {
+    const cnt = new Map();
+    for (const e of S.ev) if (e.src === 'SML' && e.ceid) { const c = cnt.get(e.ceid) || { n: 0, first: e }; c.n++; cnt.set(e.ceid, c); }
+    const ids = new Set([...cnt.keys(), ...S.ceidAuto.keys(), ...Object.keys(DICT.ceid || {})]);
+    if (!ids.size) return '';
+    const rows = [...ids].sort((a, b) => (cnt.get(b) || { n: 0 }).n - (cnt.get(a) || { n: 0 }).n || (+a) - (+b)).map(id => {
+      const d = (DICT.ceid || {})[id] || {}, auto = S.ceidAuto.get(id), c = cnt.get(id);
+      const src = d.name ? (d.source === 'guess' ? '字典檔（推測）' : '字典檔') : auto ? 'Trace 自動' : '—';
+      return '<tr><td class="mono num">' + esc(id) + '</td><td>' + esc(ceidName(id) || '（未知）') + '</td><td class="mono">' + esc(auto || '—') + '</td>' +
+        '<td class="wrap">' + esc(d.note || '') + '</td><td class="nowrap">' + src + '</td>' +
+        '<td class="num">' + (c ? '<button class="linkbtn" data-act="ceidtl" data-ceid="' + esc(id) + '">' + num(c.n) + '</button>' : '0') + '</td></tr>';
+    }).join('');
+    return '<div class="card"><h2>CEID 對照表</h2><p class="desc">機台事件代碼的意思。名稱先看字典檔 <span class="mono">data/dictionary.js</span>，沒有的話用 Trace 裡「CEID 對應的邏輯元件」自動產生。' +
+      '要補充或修正，直接編輯字典檔後重新整理網頁。點次數可在時間軸列出這個 CEID 的所有事件。</p>' +
+      '<div class="tbl-wrap"><table><thead><tr><th class="num">CEID</th><th>名稱</th><th>Trace 邏輯元件</th><th>說明</th><th>來源</th><th class="num">SML 次數</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
+  }
+
+  /* ================= 事件處理 ================= */
+
+  function onClick(ev) {
+    const t = ev.target.closest('[data-act]');
+    if (!t || ev.target.closest('input[type=checkbox]')) return;
+    const a = t.dataset.act;
+    if (a === 'tlcat') goTimeline({ cat: t.dataset.cat });
+    else if (a === 'range') goTimeline({ from: +t.dataset.from, to: +t.dataset.to });
+    else if (a === 'anomcat') { S.anom.cat = t.dataset.cat; S.anom.open = null; render(); }
+    else if (a === 'gocheck') { S.tab = 'transfer'; render(); const x = document.getElementById('gbcheck'); if (x) x.scrollIntoView({ block: 'start' }); }
+    else if (a === 'anomby') { S.anom.by = t.dataset.by; S.anom.openLot = null; S.anom.openSub = null; render(); }
+    else if (a === 'anomlot') { S.anom.openLot = S.anom.openLot === t.dataset.key ? null : t.dataset.key; S.anom.openSub = null; render(); }
+    else if (a === 'anomsub') { S.anom.openSub = S.anom.openSub === t.dataset.key ? null : t.dataset.key; render(); }
+    else if (a === 'anomrow') { S.anom.open = S.anom.open === t.dataset.key ? null : t.dataset.key; render(); }
+    else if (a === 'grouptl') {
+      const g = S.groups.find(x => x.key === t.dataset.key);
+      goTimeline({ group: g.key, groupLabel: CATS[g.cat].label + ' ' + g.title });
+    } else if (a === 'ctx' && (S.tab === 'lots' || S.tab === 'transfer' || S.tab === 'anomaly' || t.closest('#drawer'))) {
+      // 批次追蹤、搬運頁：在右側面板看詳細，不跳到時間軸
+      openDrawer({ ev: S.all[+t.dataset.id] });
+    } else if ((a === 'runopen' || a === 'runtl') && (S.tab === 'lots' || S.tab === 'transfer' || S.tab === 'anomaly') && !t.closest('#drawer')) {
+      openDrawer({ run: S.runs[+t.dataset.run] });
+    } else if (a === 'drawerclose') closeDrawer();
+    else if (a === 'drawerback') { const p = drawerHist.pop(); if (p) openDrawer(p, true); }
+    else if (a === 'runopen' && t.closest('#drawer')) openDrawer({ run: S.runs[+t.dataset.run] });
+    else if (a === 'ctx' || a === 'ctxgo') {
+      const e = S.all[+t.dataset.id];
+      closeDrawer();
+      goTimeline({ from: e.ts - 30000, to: e.ts + 30000, focus: e.id });
+    } else if (a === 'lotrow') { S.lotView.sel = S.lotView.sel === t.dataset.lot ? null : t.dataset.lot; render(); }
+    else if (a === 'lottl') goTimeline({ lot: t.dataset.lot });
+    else if (a === 'lotmode') { S.lotView.raw = t.dataset.mode === 'raw'; render(); }
+    else if (a === 'openlot') { closeDrawer(); S.tab = 'lots'; S.lotView.sel = t.dataset.lot; S.lotView.q = ''; render(); window.scrollTo({ top: 0 }); }
+    else if (a === 'tlrow') {
+      const id = +t.dataset.id;
+      S.tl.open = S.tl.open === id ? null : id;
+      renderTimelineResults();
+    } else if (a === 'src') { S.tl.src[t.dataset.src] = !S.tl.src[t.dataset.src]; S.tl.page = 0; render(); }
+    else if (a === 'rmlot') { S.tl.lot = ''; S.tl.page = 0; render(); }
+    else if (a === 'rmgroup') { S.tl.group = ''; S.tl.groupLabel = ''; S.tl.page = 0; render(); }
+    else if (a === 'tlclear') { S.tl = defaultTl(); render(); }
+    else if (a === 'runtl' || a === 'runopen') {
+      const r = S.runs[+t.dataset.run];
+      closeDrawer();
+      goTimeline({ run: r.id, runLabel: r.inst + ' ' + fmt(r.ts, false), focus: a === 'runopen' ? r.lines[0].id : undefined });
+    } else if (a === 'ceidtl') goTimeline({ q: 'CEID ' + t.dataset.ceid + ' ', src: { CMD: false, SML: true, TRACE: false } });
+    else if (a === 'rmrun') { S.tl.run = null; S.tl.page = 0; render(); }
+    else if (a === 'page') { S.tl.page = +t.dataset.p; S.tl.open = null; renderTimelineResults(); $('#tlResults').scrollIntoView({ block: 'start' }); }
+  }
+
+  let debounce = null;
+  function onInput(ev) {
+    const id = ev.target.id;
+    if (id === 'tlQ') {
+      clearTimeout(debounce);
+      debounce = setTimeout(() => { S.tl.q = ev.target.value; S.tl.page = 0; S.tl.open = null; renderTimelineResults(); }, 250);
+    } else if (id === 'lotQ' || id === 'scenQ') {
+      clearTimeout(debounce);
+      const el = ev.target, pos = el.selectionStart;
+      debounce = setTimeout(() => {
+        if (id === 'lotQ') S.lotView.q = el.value; else S.scenView.q = el.value;
+        render();
+        const n = document.getElementById(id); if (n) { n.focus(); n.setSelectionRange(pos, pos); }
+      }, 250);
+    }
+  }
+
+  function onChange(ev) {
+    const t = ev.target;
+    if (t.dataset.file !== undefined) { S.files[+t.dataset.file].on = t.checked; refreshActive(); return; }
+    if (t.id === 'chartDay') { S.chartDay = t.value; drawTrend(); }
+    else if (t.id === 'tlCat') { S.tl.cat = t.value; S.tl.page = 0; S.tl.open = null; renderTimelineResults(); }
+    else if (t.id === 'tlFrom') { S.tl.from = fromInput(t.value); S.tl.page = 0; renderTimelineResults(); }
+    else if (t.id === 'tlTo') { S.tl.to = fromInput(t.value); S.tl.page = 0; renderTimelineResults(); }
+    else if (t.id === 'lotOthers') { S.lotView.withOthers = t.checked; render(); }
+    else if (t.id === 'scenSort') { S.scenView.sort = t.value; render(); }
+  }
+
+  // 趨勢圖的滑鼠提示與點擊
+  function onChartMove(ev) {
+    const tip = $('#tip');
+    const hit = ev.target.closest && ev.target.closest('#trend .hit');
+    if (!hit || !S._trend) { tip.hidden = true; return; }
+    const i = +hit.dataset.i, T = S._trend;
+    const a = T.start + i * T.bucket, b = a + T.bucket;
+    const c = T.counts[i];
+    const total = c.reduce((x, y) => x + y, 0);
+    tip.innerHTML = '<div class="t">' + fmt(a, false).slice(0, 11) + ' – ' + (fmtDay(a) === fmtDay(b - 1) ? fmtHM(b) : fmt(b, false).slice(0, 11)) + '</div>' +
+      SERIES.slice().reverse().map(s => { const k = SERIES.indexOf(s); return '<div class="r"><span><i class="dot" style="background:' + s.color + '"></i>' + s.label + '</span><b>' + num(c[k]) + '</b></div>'; }).join('') +
+      '<div class="r" style="margin-top:4px"><span>合計</span><b>' + num(total) + '</b></div>';
+    tip.hidden = false;
+    const r = tip.getBoundingClientRect();
+    let x = ev.clientX + 14, y = ev.clientY + 14;
+    if (x + r.width > innerWidth - 8) x = ev.clientX - r.width - 14;
+    if (y + r.height > innerHeight - 8) y = ev.clientY - r.height - 14;
+    tip.style.left = x + 'px'; tip.style.top = y + 'px';
+  }
+  function onChartClick(ev) {
+    const hit = ev.target.closest && ev.target.closest('#trend .hit');
+    if (!hit || !S._trend) return;
+    const T = S._trend, a = T.start + (+hit.dataset.i) * T.bucket;
+    $('#tip').hidden = true;
+    goTimeline({ from: a, to: a + T.bucket - 1, cat: 'any' });
+  }
+
+  /* ================= 初始化 ================= */
+
+  function init() {
+    $('#btnFolder').onclick = () => $('#inFolder').click();
+    $('#btnFiles').onclick = () => $('#inFiles').click();
+    $('#inFolder').onchange = e => { loadFiles([...e.target.files]); e.target.value = ''; };
+    $('#inFiles').onchange = e => { loadFiles([...e.target.files]); e.target.value = ''; };
+    $('#btnClear').onclick = () => {
+      S.files = []; S.tl = defaultTl(); S.anom = { cat: '', open: null }; S.lotView.sel = null; S.chartDay = ''; S.tab = 'overview';
+      rebuild();
+    };
+    // 頂部快速查詢：批號或盒號 → 批次追蹤頁；完全符合某個批號就直接展開
+    $('#quick').onsubmit = e => {
+      e.preventDefault();
+      const v = $('#quickQ').value.trim();
+      if (!v) return;
+      const lot = S.lots.find(L => L.lot.toLowerCase() === v.toLowerCase());
+      S.tab = 'lots';
+      S.lotView.q = v;
+      S.lotView.sel = lot ? lot.lot : null;
+      render();
+      window.scrollTo({ top: 0 });
+    };
+    document.querySelectorAll('.tabs button').forEach(b => { b.onclick = () => { closeDrawer(); S.tab = b.dataset.tab; render(); window.scrollTo({ top: 0 }); }; });
+
+    const view = $('#view');
+    view.addEventListener('click', onClick);
+    view.addEventListener('input', onInput);
+    view.addEventListener('change', onChange);
+    view.addEventListener('mousemove', onChartMove);
+    view.addEventListener('mouseleave', () => { $('#tip').hidden = true; });
+    view.addEventListener('click', onChartClick);
+
+    // 拖放（整個視窗都可以放）
+    let depth = 0;
+    window.addEventListener('dragenter', e => { e.preventDefault(); depth++; document.body.classList.add('dragging'); $('#drop').classList.add('over'); });
+    window.addEventListener('dragleave', () => { if (--depth <= 0) { depth = 0; document.body.classList.remove('dragging'); $('#drop').classList.remove('over'); } });
+    window.addEventListener('dragover', e => e.preventDefault());
+    window.addEventListener('drop', async e => {
+      e.preventDefault(); depth = 0;
+      document.body.classList.remove('dragging'); $('#drop').classList.remove('over');
+      const dt = e.dataTransfer;
+      if (!dt) return;
+      // dataTransfer 只在事件當下有效，await 之前先把檔案和資料夾項目都取出來
+      const plain = [...(dt.files || [])];
+      const entries = [...(dt.items || [])].filter(i => i.kind === 'file')
+        .map(i => (i.webkitGetAsEntry ? i.webkitGetAsEntry() : null)).filter(Boolean);
+      let files = [];
+      readErrors = 0;
+      if (entries.length) {
+        status('讀取拖進來的檔案…');
+        files = (await Promise.all(entries.map(en => readEntry(en, '')))).flat();
+      }
+      // 有些拖曳來源（壓縮檔、郵件附件、部分程式）拿不到資料夾項目，改用一般檔案清單
+      if (!files.length) files = plain;
+      if (!files.length) {
+        status(readErrors ? '有 ' + readErrors + ' 個檔案讀不到。' + READ_HINT : '拖進來的不是檔案，請從檔案總管拖曳 log 檔或資料夾，或改用「選擇資料夾」', 8000);
+        return;
+      }
+      loadFiles(files);
+    });
+
+    let rz = null;
+    window.addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => { if (S.tab === 'overview' && S.files.length) drawOverviewCharts(); }, 150); });
+
+    // 測試用：window.CIMLog.loadFiles([...File])
+    window.CIMLog = { loadFiles, state: S };
+  }
+
+  init();
+})();

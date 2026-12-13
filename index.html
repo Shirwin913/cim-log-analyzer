@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CIM Log 分析</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <h1>CIM Log 分析</h1>
+    <span class="sub">CMD・SML・Trace，在瀏覽器本機解析，不會上傳</span>
+  </div>
+  <div class="actions">
+    <form id="quick" class="quick" hidden>
+      <input type="search" id="quickQ" placeholder="查批號或盒號，按 Enter" aria-label="查批號或盒號">
+    </form>
+    <button class="btn primary" id="btnFolder">選擇資料夾</button>
+    <button class="btn" id="btnFiles">選擇檔案</button>
+    <button class="btn ghost" id="btnClear" hidden>清除</button>
+    <input type="file" id="inFolder" webkitdirectory multiple hidden>
+    <input type="file" id="inFiles" multiple hidden>
+  </div>
+</header>
+
+<main id="app">
+  <section id="drop" class="drop">
+    <div class="drop-inner">
+      <div class="drop-icon" aria-hidden="true">⇩</div>
+      <p class="drop-title">把 log 資料夾或檔案拖到這裡</p>
+      <p class="drop-hint">可一次放入整個資料夾（例如含 CMD、SML、Trace 子資料夾）。<br>
+        會依檔名（CMD_ / SML_ / Trace_）或內容自動判斷類型，自動處理 Big5 中文。</p>
+    </div>
+  </section>
+
+  <section id="loaded" hidden>
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-tab="overview" class="on">總覽</button>
+      <button role="tab" data-tab="anomaly">異常彙整</button>
+      <button role="tab" data-tab="lots">批次追蹤</button>
+      <button role="tab" data-tab="transfer">搬運與機台狀態</button>
+      <button role="tab" data-tab="timeline">時間軸</button>
+      <button role="tab" data-tab="scenario">劇本耗時</button>
+    </nav>
+    <div id="view"></div>
+  </section>
+</main>
+
+<div id="status" class="status" hidden></div>
+<div id="tip" class="tip" hidden></div>
+
+<script src="data/dictionary.js"></script>
+<script src="js/parsers.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
