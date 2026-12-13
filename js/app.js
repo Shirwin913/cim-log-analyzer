@@ -456,6 +456,84 @@
   }
   const smlLeaves = t => !t ? [] : t.t === 'L' ? t.c.flatMap(smlLeaves) : [t.v];
 
+  /* 劇本內部的細項：觸發時帶入的 LI、每個元件的條件判斷、設定的變數、WebService 回傳與輸出、WARN／ERROR。
+     同一個元件跑好幾次（迴圈）時用第幾次區分 */
+  function traceFacts(r, norm) {
+    const out = [], cnt = new Map();
+    const push = (key, f) => { const k = cnt.get(key) || 0; cnt.set(key, k + 1); out.push(Object.assign(f, { key: key + '#' + k, n: k })); };
+    const head = (r.lines[0] && r.lines[0].text) || '';
+    for (const m of head.matchAll(/名稱:\s*(\w+),\s*型態:\s*\w+,\s*值:\s*"([^"]*)"\s*\(劇本被觸發時帶入\)/g))
+      push('LI ' + m[1], { kind: 'li', comp: '', label: '劇本輸入 LI[' + m[1] + ']', val: m[2], ev: r.lines[0] });
+    for (const e of r.lines) {
+      const c = e.component, t = e.text || '';
+      if (e.level === 'ERROR' || e.level === 'WARN') {
+        const msg = String(e.title || t.split('\n').find(s => /=>|錯誤|失敗|Error/i.test(s)) || '').replace(/^.*?\]\s*\[[^\]]*\]\s*/, '').replace(/^元件名稱:\s*"[^"]*"[，,：:]?\s*/, '').trim();
+        push('ERR ' + (c || '') + ' ' + norm(msg).replace(/\d+/g, 'N').slice(0, 80), { kind: 'err', comp: c || '', label: (c ? c + ' ' : '') + e.level, val: msg.slice(0, 160), level: e.level, ev: e });
+      }
+      if (!c) continue;
+      for (const m of t.matchAll(/(條件\d+):\s*([^\n]+?)\s*=>\s*判斷\s*([^\n]*?)\s*(?:=>\s*)?(不成立|成立)\s*$/gm))
+        push('COND ' + c + ' ' + m[1] + ' ' + m[2], { kind: 'cond', comp: c, label: c + '　' + m[1] + '：' + m[2], val: m[4], detail: m[3], ev: e });
+      for (const m of t.matchAll(/=>\s*設定 (\w+)\[([^\]]+)\] = ("([^"\n]*)"|[^\n]*)/g))
+        push('SET ' + c + ' ' + m[1] + '[' + m[2] + ']', { kind: 'set', comp: c, label: c + '　設定 ' + m[1] + '[' + m[2] + ']', val: m[4] != null ? m[4] : m[3].trim(), ev: e });
+      const ret = t.match(/執行後回傳:\s*(\S+)/);
+      if (ret) {
+        push('RET ' + c, { kind: 'ret', comp: c, label: c + '　回傳', val: ret[1], ev: e });
+        for (const m of (t.split('產生PD變數')[1] || '').matchAll(/名稱:\s*(out_\w+),\s*型態:\s*\w+,\s*內容:\s*"([^"]*)"/g))
+          push('OUT ' + c + ' ' + m[1], { kind: 'out', comp: c, label: c + '　輸出 ' + m[1], val: m[2], ev: e });
+      }
+    }
+    return out;
+  }
+
+  // 兩次劇本執行的細項比對。major：判斷結果相反、回傳不同、成功批有值這批是空的、這批才有的錯誤；minor：其他值不同（批號、時間、片數等）
+  function traceRunDiff(ra, rb, na, nb) {
+    const A = traceFacts(ra, na), B = traceFacts(rb, nb), major = [], minor = [];
+    const mb = new Map(B.map(f => [f.key, f])), ka = new Set(A.map(f => f.key));
+    const add = (list, f, g, what, a, b) => list.push({ path: f.label + (f.n ? '（第 ' + (f.n + 1) + ' 次）' : ''), what, a, b, inst: '', ea: f.ev, eb: g ? g.ev : null });
+    const msgVar = /err|msg|fail|alarm|reason/i;
+    const liOf = F => new Map(F.filter(f => f.kind === 'li').map(f => [f.key.replace(/^LI (\w+)#\d+$/, '$1'), f.val]));
+    const liA = liOf(A), liB = liOf(B);
+    // 劇本分岔的那個元件：兩批各自成立的條件（給「劇本路徑不同」說明原因用）
+    const branchAt = comp => {
+      const pick = F => F.filter(f => f.kind === 'cond' && f.comp === comp && f.val === '成立').map(f => f.label.replace(comp + '　', '') + '（' + f.detail + '）').join('；');
+      return { a: pick(A), b: pick(B) };
+    };
+    for (const f of A) {
+      const g = mb.get(f.key);
+      if (!g) {
+        if (f.kind === 'li') add(major, f, null, '少了這個輸入', f.val || '（空）', '（沒有）');
+        continue;  // 元件沒走到的話，路徑不同已經會標出來
+      }
+      if (f.kind === 'cond') {
+        // 判斷用到的輸入（例如 LI[PORTID]、LI[LOT_OPER]）兩批本來就不同，結果相反是正常的，收到「值不同」
+        const why = [...f.label.matchAll(/LI\[(\w+)\]/g)].map(m => m[1]).find(k => liA.has(k) && liB.has(k) && na(liA.get(k)) !== nb(liB.get(k)));
+        if (f.val !== g.val && why) add(minor, f, g, '', f.detail + ' → ' + f.val, g.detail + ' → ' + g.val + '（因為 LI[' + why + '] 本來就不同）');
+        else if (f.val !== g.val) add(major, f, g, '判斷結果相反', f.detail + ' → ' + f.val, g.detail + ' → ' + g.val);
+        else if (na(f.detail) !== nb(g.detail)) add(minor, f, g, '', f.detail, g.detail);
+      } else if (f.kind === 'ret') {
+        if (f.val !== g.val) add(major, f, g, '回傳不同', f.val, g.val);
+      } else if (f.kind !== 'err') {
+        if (f.val && !g.val) add(major, f, g, '這批是空值', f.val, '（空）');
+        else if (!f.val && g.val && msgVar.test(f.label) && f.kind !== 'li') add(major, f, g, '這批多了訊息', '（空）', g.val);
+        else if (na(f.val) !== nb(g.val)) add(minor, f, g, '', f.val, g.val);
+      }
+    }
+    // 走失敗路徑的 WARN，如果是因為判斷用到的輸入本來就不同（例如 Port 2 的批走 PortB 那條），不算異常
+    const explain = (F, g) => F.filter(f => f.kind === 'cond' && f.comp === g.comp).flatMap(f => [...f.label.matchAll(/LI\[(\w+)\]/g)].map(m => m[1]))
+      .find(k => liA.has(k) && liB.has(k) && na(liA.get(k)) !== nb(liB.get(k)));
+    let unexplained = 0;
+    for (const f of A) if (f.kind === 'err' && !mb.has(f.key) && !explain(A, f)) unexplained++;
+    for (const g of B) {
+      if (g.kind !== 'err' || ka.has(g.key)) continue;
+      const liDiff = explain(B, g);
+      if (liDiff) minor.push({ path: g.label, a: '（沒有）', b: g.val + '（因為 LI[' + liDiff + '] 本來就不同）', inst: '', ea: null, eb: g.ev });
+      else { unexplained++; major.push({ path: g.label, what: '這批才有的 ' + g.level, a: '（沒有）', b: g.val, inst: '', ea: null, eb: g.ev }); }
+    }
+    // 兩邊多出來的 WARN 都能用「輸入本來就不同」解釋 → 劇本結果 warn／正常的不同也不算差異
+    const warnExplained = !unexplained;
+    return { major, minor, branchAt, warnExplained };
+  }
+
   function cmpItems(L, i) {
     const W = cmpWindow(L, i), out = { CMD: [], SML: [], TRACE: [] };
     const ids = [L.lot, ...L.cassettes].filter(Boolean);
@@ -499,7 +577,9 @@
       const head = (r.lines[0] && r.lines[0].text) || '';
       if (!ids.some(x => head.includes(x))) continue;
       const path = r.path.filter(c => !/^ScenarioEnd/.test(c));
-      out.TRACE.push({ key: r.name, label: '劇本 ' + r.name, val: r.st.k === 'ok' ? '' : r.st.k, ts: r.ts, run: r, dur: r.dur, path, bad: r.st.k === 'fail' });
+      // 同一支劇本處理不同事件（例如 REPORT_MSG 的 EVENT、FUNCTION_EXECUTION 的 FUNCTION_TYPE）要分開對
+      const li = runLI(r), sub = li.EVENT || li.FUNCTION_TYPE || '';
+      out.TRACE.push({ key: r.name + (sub ? ' ' + sub : ''), label: '劇本 ' + r.name + (sub ? ' ' + sub.replace(/^EAP_/, '') : ''), val: r.st.k === 'ok' ? '' : r.st.k, ts: r.ts, run: r, dur: r.dur, path, bad: r.st.k === 'fail' });
     }
     // 連續相同的步驟合成一筆（例如每片一次的 CEID 10、WAFER_COUNT）
     for (const s of Object.keys(out)) {
@@ -515,6 +595,8 @@
     out.W = W; out.norm = norm;
     return out;
   }
+
+  const cmpPath = p => p.filter(c => !/(^|_)Port[A-D](_|$)|(^|_)P0?\d(_|$)|_LP\d(_|$)/.test(c));
 
   function lcsAlign(A, B) {
     const n = A.length, m = B.length, dp = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
@@ -573,10 +655,29 @@
               d.minor.forEach(x => r.minor.push(Object.assign(x, { inst: tag })));
             }
           }
-          if (r.a.val !== r.b.val) { r.d = 'value'; r.why = '成功批「' + (r.a.val || '正常') + '」，這批「' + (r.b.val || '正常') + '」'; }
-          else if (r.a.path && r.b.path && r.a.path.join('>') !== r.b.path.join('>')) {
-            let k = 0; while (k < r.a.path.length && r.a.path[k] === r.b.path[k]) k++;
-            r.d = 'path'; r.why = (k ? '在 ' + r.a.path[k - 1] + ' 之後，' : '') + '成功批走 ' + (r.a.path[k] || '（結束）') + '，這批走 ' + (r.b.path[k] || '（結束）');
+          // Trace 劇本內部細項：條件判斷、變數、WebService 回傳、錯誤
+          if (s === 'TRACE' && r.a.run && r.b.run) {
+            const d = traceRunDiff(r.a.run, r.b.run, a.norm, b.norm);
+            r.issues = d.major; r.minor = d.minor; r.tr = true; r.branchAt = d.branchAt;
+            // 一邊 warn、一邊正常，但 warn 只是因為 Port／作業站不同走了另一條路：不算結果不同
+            if ([r.a.val, r.b.val].sort().join('|') === '|warn' && d.warnExplained && !d.major.length) r.warnOk = true;
+          }
+          if (r.a.val !== r.b.val && !r.warnOk) {
+            r.d = 'value'; r.why = '成功批「' + (r.a.val || '正常') + '」，這批「' + (r.b.val || '正常') + '」';
+            if (r.tr && r.issues.length) r.why += '；劇本內容：' + r.issues[0].path + ' ' + r.issues[0].what + '（成功批 ' + r.issues[0].a + '，這批 ' + r.issues[0].b + '）' + (r.issues.length > 1 ? '，共 ' + r.issues.length + ' 處' : '');
+          }
+          else if (r.a.path && r.b.path && cmpPath(r.a.path).join('>') !== cmpPath(r.b.path).join('>')) {
+            // Port 專屬的元件（PortA_…、…_PortB）不同 Port 本來就走不同條，先拿掉再比
+            const pa = cmpPath(r.a.path), pb = cmpPath(r.b.path);
+            let k = 0; while (k < pa.length && pa[k] === pb[k]) k++;
+            r.d = 'path'; r.why = (k ? '在 ' + pa[k - 1] + ' 之後，' : '') + '成功批走 ' + (pa[k] || '（結束）') + '，這批走 ' + (pb[k] || '（結束）');
+            // 分岔的原因：分岔點那個元件裡判斷結果相反或回傳不同的地方
+            const cause = (r.issues || []).find(x => /判斷結果相反|回傳不同/.test(x.what) && k && x.path.startsWith(pa[k - 1] + '　')) || (r.issues || []).find(x => /判斷結果相反|回傳不同/.test(x.what));
+            if (cause) r.why += '；原因：' + cause.path + ' ' + cause.what + '（成功批 ' + cause.a + '，這批 ' + cause.b + '）';
+            else if (k && r.branchAt) {
+              const br = r.branchAt(pa[k - 1]);
+              if (br.a || br.b) r.why += '；' + pa[k - 1] + ' 成功批成立的是 ' + (br.a || '（沒有）') + '，這批成立的是 ' + (br.b || '（沒有）');
+            }
           } else if (r.issues && r.issues.length) {
             const x = r.issues[0];
             r.d = 'content'; r.why = x.inst + (x.path || '整則訊息') + ' ' + x.what + '（成功批 ' + x.a + '，這批 ' + x.b + '）' + (r.issues.length > 1 ? '，共 ' + r.issues.length + ' 處' : '') +
@@ -584,7 +685,7 @@
           } else if (r.a.n !== r.b.n) { r.d = 'count'; r.why = '成功批 ' + r.a.n + ' 次，這批 ' + r.b.n + ' 次'; }
           else if (r.a.gap != null && r.b.gap != null && r.b.gap > 3 * r.a.gap && r.b.gap - r.a.gap > MIN) { r.d = 'time'; r.why = '和上一步隔 ' + fmtDur(r.b.gap) + '，成功批 ' + fmtDur(r.a.gap); }
           else if (r.a.dur != null && r.b.dur != null && r.b.dur > 3 * r.a.dur && r.b.dur - r.a.dur > 30000) { r.d = 'time'; r.why = '劇本花 ' + fmtDur(r.b.dur) + '，成功批 ' + fmtDur(r.a.dur); }
-          else r.d = 'same';
+          else { r.d = 'same'; if (r.warnOk) r.why = '一邊 warn 只是因為 Port／作業站不同走了另一條路，不算差異'; }
         } else if (r.a) {
           r.d = !cmpCovered(s, L, r.est) ? 'nocov' : open && r.tail ? 'notyet' : 'missing';
           r.why = r.d === 'nocov' ? '這批這段時間沒有 ' + CMP_SRC[s] + ' log，無法確認' : r.d === 'notyet' ? '這批還在作業或 log 已結束' : '';
@@ -605,7 +706,7 @@
     // 第一個不一樣的地方：依這批的時間順序，優先找結果不同／路徑不同／多出來的失敗
     const all = ['CMD', 'SML', 'TRACE'].flatMap(s => res[s].map(r => Object.assign(r, { src: s })));
     // 這批比成功批「好」的不同（成功批有警告、這批正常）排到後面
-    const pri = r => r.d === 'value' && !r.b.val && !r.b.bad ? 3 : r.d === 'value' || r.d === 'path' || r.d === 'content' ? 0 : r.d === 'extra' && r.b.bad ? 0 : r.d === 'missing' ? 1 : r.d === 'extra' ? 2 : r.d === 'count' || r.d === 'time' ? 3 : 9;
+    const pri = r => r.d === 'value' && !r.b.val && !r.b.bad && !(r.issues && r.issues.length) ? 3 : r.d === 'value' || r.d === 'path' || r.d === 'content' ? 0 : r.d === 'extra' && r.b.bad ? 0 : r.d === 'missing' ? 1 : r.d === 'extra' ? 2 : r.d === 'count' || r.d === 'time' ? 3 : 9;
     const cands = all.filter(r => pri(r) < 9).sort((x, y) => x.off - y.off);
     // 依時間取最早的「結果不同／路徑不同／多出來的失敗／缺少」；都沒有才看次數、時間
     res.first = cands.find(r => pri(r) <= 1) || cands[0] || null;
@@ -624,7 +725,18 @@
       list.slice(0, 60).map(x => '<tr><td class="mono small">' + esc(x.inst + (x.path || '整則訊息')) + '</td>' + (major ? '<td class="nowrap"><b style="color:var(--c-fail)">' + esc(x.what) + '</b></td>' : '') +
         '<td class="mono small wrap">' + esc(String(x.a).slice(0, 80)) + '</td><td class="mono small wrap">' + esc(String(x.b).slice(0, 80)) + '</td></tr>').join('') +
       (list.length > 60 ? '<tr><td colspan="4" class="muted small">…還有 ' + (list.length - 60) + ' 處</td></tr>' : '') + '</tbody></table>';
-    const raw = I[0] && I[0].ea ? ' <button class="linkbtn small" data-act="ctx" data-id="' + I[0].ea.id + '">成功批原文</button> <button class="linkbtn small" data-act="ctx" data-id="' + I[0].eb.id + '">這批原文</button>' : '';
+    const raw = !r.tr && I[0] && I[0].ea ? ' <button class="linkbtn small" data-act="ctx" data-id="' + I[0].ea.id + '">成功批原文</button> <button class="linkbtn small" data-act="ctx" data-id="' + I[0].eb.id + '">這批原文</button>' : '';
+    if (r.tr) {
+      // Trace：每一處都可以點開兩邊那一行
+      const btn = (e, t) => e ? '<button class="linkbtn small" data-act="ctx" data-id="' + e.id + '">' + t + '</button>' : '';
+      const ttbl = (list, major) => '<table class="mini"><thead><tr><th>元件／項目</th>' + (major ? '<th>差異</th>' : '') + '<th>成功批</th><th>這批</th><th>原文</th></tr></thead><tbody>' +
+        list.slice(0, 60).map(x => '<tr><td class="mono small wrap">' + esc(x.path) + '</td>' + (major ? '<td class="nowrap"><b style="color:var(--c-fail)">' + esc(x.what) + '</b></td>' : '') +
+          '<td class="mono small wrap">' + esc(String(x.a).slice(0, 120)) + '</td><td class="mono small wrap">' + esc(String(x.b).slice(0, 120)) + '</td><td class="nowrap">' + btn(x.ea, '成功批') + ' ' + btn(x.eb, '這批') + '</td></tr>').join('') +
+        (list.length > 60 ? '<tr><td colspan="5" class="muted small">…還有 ' + (list.length - 60) + ' 處</td></tr>' : '') + '</tbody></table>';
+      return '<details class="inline"><summary class="small">' + (I.length ? '<b style="color:var(--c-fail)">劇本內容不同 ' + I.length + ' 處</b>' : '') + (I.length && M.length ? '，' : '') +
+        (M.length ? '<span class="muted">值不同 ' + M.length + ' 個（批號、片數、時間等，多半正常）</span>' : '') + '</summary>' +
+        (I.length ? ttbl(I, true) : '') + (M.length ? '<details class="inline"><summary class="small muted">值不同的項目</summary>' + ttbl(M, false) + '</details>' : '') + '</details>';
+    }
     return '<details class="inline"><summary class="small">' + (I.length ? '<b style="color:var(--c-fail)">少報／空值 ' + I.length + ' 處</b>' : '') + (I.length && M.length ? '，' : '') +
       (M.length ? '<span class="muted">值不同 ' + M.length + ' 個（時間、片號等，多半正常）</span>' : '') + '</summary>' +
       (I.length ? tbl(I, true) + raw : '') + (M.length ? '<details class="inline"><summary class="small muted">值不同的項目</summary>' + tbl(M, false) + '</details>' : '') + '</details>';
