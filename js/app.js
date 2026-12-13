@@ -154,8 +154,10 @@
     S.tidIdx = new Map();
     for (const e of S.ev) if (e.tid != null) { const a = S.tidIdx.get(e.tid); if (a) a.push(e); else S.tidIdx.set(e.tid, [e]); }
     S.lots = buildLots(S.ev);
+    attachLoose();
     S.boxes = buildBoxes(S.ev);
     Object.assign(S, buildRuns(S.ev)); // 要在 buildGroups 之前：失敗分支的劇本會被標成「失敗回報」
+    supplementSteps();
     S.jobs = buildJobs();
     S.ports = buildPorts();
     markModes();
@@ -204,6 +206,14 @@
     const out = [...m.values()];
     const alarms = lotAlarmPool(ev);
     for (const L of out) {
+      // 重複上機：以成功那次（有作業開始的最後一次，沒有就用最後一次）為準計時
+      L.attempts = buildAttempts(L);
+      if (L.attempts.length) {
+        const main = L.attempts[L.mainAttempt];
+        L.mvin = main.ts;
+        const js = L.events.find(e => e.tag === 'JOB_STATUS' && (e.data || {}).JOB_STATUS === 'JOB_START' && e.ts >= main.ts - 500);
+        L.jobStart = js ? js.ts : null;
+      }
       L.status = L.mvout ? '已出站' : L.jobEnd ? '作業結束' : L.jobStart ? '作業中' : L.mvin ? '已進站' : '未進站';
       L.dur = L.mvin != null && L.mvout != null ? L.mvout - L.mvin : null;
       L.flow = checkFlow(L);
@@ -213,6 +223,166 @@
       L.alarmGroups = groupAlarms(L.alarms);
     }
     return out.sort((a, b) => a.first - b.first);
+  }
+
+  /* 每一次上機：以 MVIN 切開（同一筆指令會記兩行，2 秒內算同一次），
+     一次上機 = 這次 MVIN 到下一次 MVIN 之前；第一次也包含 MVIN 之前的派工、檢查 */
+  function buildAttempts(L) {
+    const starts = [];
+    for (const e of L.events) if (e.tag === 'MVIN' && (!starts.length || e.ts - starts[starts.length - 1].ts > 2000)) starts.push(e);
+    if (!starts.length) { L.mainAttempt = 0; return []; }
+    const last = starts.length - 1;
+    const list = starts.map((s, i) => {
+      const lo = i ? s.ts - 500 : -Infinity, hi = i < last ? starts[i + 1].ts - 500 : Infinity;
+      const evs = L.events.filter(e => e.ts >= lo && e.ts < hi);
+      const js = st => evs.find(e => e.tag === 'JOB_STATUS' && (e.data || {}).JOB_STATUS === st);
+      const jobStart = js('JOB_START'), jobEnd = js('JOB_END'), mvout = evs.find(e => e.tag === 'MVOUT');
+      const fails = evs.filter(e => e.cat === 'fail');
+      const f = fails[0], reason = f ? ((f.data || {}).MESSAGE || f.title) : '';
+      let st, label;
+      if (mvout) { st = 'ok'; label = '已出站'; }
+      else if (jobEnd) { st = 'ok'; label = '作業結束'; }
+      else if (jobStart) { st = i < last ? 'missing' : 'pending'; label = i < last ? '作業開始後中斷' : '作業中'; }
+      else if (f) { st = 'missing'; label = '進站失敗'; }
+      else { st = i < last ? 'missing' : 'pending'; label = i < last ? '沒開始作業就重上' : '已進站'; }
+      return { n: i + 1, ts: s.ts, ev: s, end: evs.length ? evs[evs.length - 1].ts : s.ts, eqp: s.eqp || '', port: s.port || '', cassette: s.cassette || '',
+        jobStart, st, label, reason, failEv: f, nEv: evs.length };
+    });
+    list.forEach((a, i) => { if (i) a.gap = a.ts - list[i - 1].end; });
+    let main = last;
+    for (let i = last; i >= 0; i--) if (list[i].jobStart) { main = i; break; }
+    L.mainAttempt = main;
+    return list;
+  }
+
+  /* 不帶批號的 CMD：依「同一個 CMD 檔（同一台機台）、Port 相同或沒帶 Port、時間在這批的範圍內」推測屬於哪一批。
+     盒號相同的可以往前多找 10 分鐘（例如進站前只帶盒號的 GET_LOT_INFO）。
+     定時回報（燈號、心跳、ADC、AHMS）、警報、Port 狀態、讀刻號已經在別的卡片處理，不放進來。 */
+  const LOOSE_SKIP = new Set(['RTM_LIGHTTOWER', 'DATA_TO_MQ_HB', 'ADC_UPLOAD', 'ALARM_REPORT', 'SET_PORT_INFO', 'REMOTE_COMMAND_SEND']);
+  function attachLoose() {
+    const byFile = new Map();
+    for (const L of S.lots) {
+      L.loose = [];
+      for (const f of new Set(L.events.map(e => e.file))) { if (!byFile.has(f)) byFile.set(f, []); byFile.get(f).push(L); }
+    }
+    for (const e of S.ev) {
+      if (e.src !== 'CMD' || e.lot || LOOSE_SKIP.has(e.tag)) continue;
+      const d = e.data || {};
+      if (e.tag === 'FUNCTION_EXECUTION' && d.FUNCTION_TYPE === 'UNLOAD_AHMS_MODEL') continue;
+      const cands = (byFile.get(e.file) || []).filter(L => {
+        if (e.eqp && L.eqps.size && !L.eqps.has(e.eqp)) return false;
+        if (e.port && L.ports.size && !L.ports.has(String(e.port))) return false;
+        const box = e.cassette && L.cassettes.has(e.cassette);
+        return e.ts >= L.first - (box ? 10 * MIN : 1000) && e.ts <= L.last + 5000;
+      });
+      if (!cands.length) continue;
+      // 有盒號相同的就只給那幾批；還是有好幾批時標「可能是另一批」
+      const boxed = cands.filter(L => e.cassette && L.cassettes.has(e.cassette));
+      const use = boxed.length ? boxed : cands;
+      for (const L of use) L.loose.push({ e, how: boxed.length ? '盒號相同' : '依時間推測', amb: use.length > 1 ? use.filter(x => x !== L).map(x => x.lot) : null });
+    }
+    // 連動機台的進站結果：每一次上機收到哪些回覆；進站失敗是「Other_Mach」時補上是哪一台
+    const partners = new Map();
+    for (const e of S.ev) {
+      const d = e.data || {};
+      if (e.src === 'CMD' && e.tag === 'FUNCTION_EXECUTION' && d.FUNCTION_TYPE === 'MVIN_RESULT' && d.SEND_MQ_LOCATION) {
+        if (!partners.has(e.file)) partners.set(e.file, new Set());
+        partners.get(e.file).add(d.SEND_MQ_LOCATION);
+      }
+    }
+    for (const L of S.lots) {
+      (L.attempts || []).forEach((a, i) => {
+        const res = L.loose.map(x => x.e).filter(e => (e.data || {}).FUNCTION_TYPE === 'MVIN_RESULT' && attemptOf(L, e.ts) === i && e.ts >= a.ts - 1000);
+        a.mvinResults = res;
+        if (!/Other_Mach/i.test(a.reason || '')) return;
+        const all = partners.get(a.ev.file) || new Set();
+        const bad = res.filter(e => e.data.SEND_RESULT_VALUE !== 'True').map(e => e.data.SEND_MQ_LOCATION + ' 回 ' + e.data.SEND_RESULT_VALUE + (e.data.CASSETTEID ? '' : '、沒有帶盒號'));
+        const got = new Set(res.map(e => e.data.SEND_MQ_LOCATION));
+        const miss = [...all].filter(m => !got.has(m)).map(m => m + ' 沒有回覆');
+        a.detail = bad.concat(miss).join('；');
+      });
+    }
+  }
+
+  /* CMD 沒記到（例如 CMD 檔比較早結束）的作業結束、出站、退盒，用 Trace 劇本或 SML 補上：
+     - Trace：JOB_STATUS（JOB_END）、MVOUT、TAKE_OUT_FOUP 劇本，開頭的 LI 變數帶批號／盒號／Port
+     - SML：CEID 94510（作業結束）、87589（可以卸盒），帶 CJ-批號
+     補上的紀錄標 synth = 'Trace' / 'SML'，CMD 同一步驟 30 秒內已經有的就不補 */
+  const SUPP_RUN = { JOB_STATUS: 1, MVOUT: 1, TAKE_OUT_FOUP: 1 };
+  const SUPP_CEID = { '94510': 'JOB_END', '87589': 'TAKE_OUT_FOUP' };
+  function runLI(r) {
+    const t = (r.lines[0] && r.lines[0].text) || '', o = {};
+    for (const m of t.matchAll(/名稱: (\w+), 型態: \w+, 值: "([^"]*)"/g)) if (!(m[1] in o)) o[m[1]] = m[2];
+    return o;
+  }
+  function supplementSteps() {
+    const touched = new Set();
+    const has = (L, k, ts) => L.events.concat((L.loose || []).map(x => x.e)).some(e => stepKey(e) === k && Math.abs(e.ts - ts) <= 30000);
+    const add = (L, x) => { if (has(L, stepKey(x), x.ts)) return; L.events.push(x); touched.add(L); };
+    const lotOf = (lot, box, ts) => S.lots.find(L => L.lot === lot) ||
+      (box ? S.lots.filter(L => L.cassettes.has(box) && L.first <= ts && ts - L.last < 3 * 3600000).pop() : null);
+    for (const r of S.runs || []) {
+      if (!SUPP_RUN[r.name]) continue;
+      const li = runLI(r);
+      if (r.name === 'JOB_STATUS' && li.JOB_STATUS !== 'JOB_END') continue;
+      const L = lotOf(li.LOT_ID, li.CASSETTEID, r.ts);
+      if (!L || L.jobStart == null || r.ts < L.jobStart) continue;
+      const first = r.lines[0] || {};
+      add(L, { id: first.id, ts: r.ts, src: 'TRACE', synth: 'Trace', run: r, file: r.file, tag: r.name, cat: null, lot: L.lot,
+        cassette: li.CASSETTEID || '', port: li.PORTID || '', eqp: li.EQP_Name || li.EQP_NAME || '', title: '（CMD 沒有這筆，來自 Trace 劇本 ' + r.name + '）', text: '',
+        data: r.name === 'JOB_STATUS' ? { JOB_STATUS: 'JOB_END' } : {} });
+    }
+    for (const e of S.ev) {
+      const k = e.src === 'SML' && e.tag === 'S6F11' && SUPP_CEID[String(e.ceid)];
+      if (!k) continue;
+      const m = e.text.match(/'CJ-([^']+)'/);
+      const L = m && S.lots.find(x => x.lot === m[1]);
+      if (!L || L.jobStart == null || e.ts < L.jobStart) continue;
+      add(L, { id: e.id, ts: e.ts, src: 'SML', synth: 'SML', file: e.file, tag: k === 'JOB_END' ? 'JOB_STATUS' : k, cat: null, lot: L.lot,
+        cassette: '', port: '', eqp: '', title: '（CMD 沒有這筆，來自 SML CEID ' + e.ceid + '）', text: '', data: k === 'JOB_END' ? { JOB_STATUS: 'JOB_END' } : {} });
+    }
+    if (!touched.size) return;
+    const alarms = lotAlarmPool(S.ev);
+    for (const L of touched) {
+      L.events.sort((a, b) => a.ts - b.ts);
+      for (const e of L.events) {
+        if (!e.synth) continue;
+        if (stepKey(e) === 'JOB_END' && (L.jobEnd == null || e.ts > L.jobEnd)) L.jobEnd = e.ts;
+        if (e.tag === 'MVOUT' && (L.mvout == null || e.ts > L.mvout)) L.mvout = e.ts;
+        if (e.ts > L.last) L.last = e.ts;
+      }
+      L.supplemented = [...new Set(L.events.filter(e => e.synth).map(e => e.synth))];
+      L.status = L.mvout ? '已出站' : L.jobEnd ? '作業結束' : L.jobStart ? '作業中' : L.mvin ? '已進站' : '未進站';
+      L.dur = L.mvin != null && L.mvout != null ? L.mvout - L.mvin : null;
+      L.flow = checkFlow(L);
+      const lo = L.mvin != null ? L.mvin : L.first, hi = L.mvout != null ? L.mvout : L.last;
+      L.alarms = alarms.filter(a => a.ts >= lo && a.ts <= hi && (!a.eqp || !L.eqps.size || L.eqps.has(a.eqp)));
+      L.alarmGroups = groupAlarms(L.alarms);
+    }
+  }
+
+  // 一筆時間屬於第幾次上機（index）
+  function attemptOf(L, ts) {
+    const A = L.attempts || [];
+    let k = 0;
+    for (let i = 1; i < A.length; i++) if (ts >= A[i].ts - 500) k = i;
+    return k;
+  }
+
+  function attemptCard(L) {
+    const A = L.attempts || [];
+    if (A.length < 2) return '';
+    const rows = A.map((a, i) => '<tr class="click" data-act="ctx" data-id="' + a.ev.id + '"><td class="nowrap"><b>第 ' + a.n + ' 次</b>' + (i === L.mainAttempt ? ' <span class="muted small">← 下面看的是這次</span>' : '') + '</td>' +
+      '<td class="time">' + fmt(a.ts, false) + '</td><td class="num nowrap">' + (a.gap != null ? fmtDur(a.gap) : '—') + '</td>' +
+      '<td class="mono nowrap">' + esc([a.eqp, a.port ? 'P0' + a.port : '', a.cassette].filter(Boolean).join(' / ')) + '</td>' +
+      '<td class="nowrap">' + flowBadge(a.st, a.label) + '</td>' +
+      '<td class="wrap small">' + (a.failEv ? '<button class="linkbtn" data-act="ctx" data-id="' + a.failEv.id + '">' + fmt(a.failEv.ts, false).slice(-8) + '</button> ' + esc(a.reason) : '') +
+      (a.detail ? '<br><b style="color:var(--c-fail)">→ ' + esc(a.detail) + '</b>' : '') + '</td></tr>').join('');
+    const nFail = A.filter((a, i) => i !== L.mainAttempt && a.st === 'missing').length;
+    return '<div class="flow"><div class="flow-head"><h3>上機紀錄　<span class="muted">同一批上機 ' + A.length + ' 次</span></h3>' +
+      flowBadge(nFail ? 'missing' : 'ok', nFail ? '失敗 ' + nFail + ' 次後重上' : '重複上機') + '</div>' +
+      '<div class="tbl-wrap"><table class="mini"><thead><tr><th>次數</th><th>進站（MVIN）</th><th class="num">距上一次結束</th><th>機台 / Port / 盒號</th><th>結果</th><th>失敗原因</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+      '<p class="muted small">以每次 MVIN 切開。進站到出站的耗時、流程檢查、晶圓進度、警報都以「第 ' + (L.mainAttempt + 1) + ' 次」為準；失敗那幾次的步驟收在下面「處理紀錄」裡。</p></div>';
   }
 
   // 所有「發生」的警報；CMD 和 SML 常常記錄同一個警報，同 ALID 5 秒內的 SML 紀錄視為重複
@@ -487,7 +657,7 @@
       if ((s.st === 'ok' || s.st === 'fail') && s.ev) { s.gap = prev != null ? s.ev.ts - prev : null; prev = s.ev.ts; }
     }
     const n = st => steps.filter(s => s.st === st).length;
-    const retries = Math.max(0, evs.filter(x => x.k === 'MVIN').length - 1);
+    const retries = Math.max(0, (L.attempts || []).length - 1);
     const runFail = evs.filter(x => x.k === 'RUN_FAIL').length;
     const bad = n('missing') + n('order') + n('fail');
     let verdict, vst;
@@ -515,10 +685,12 @@
         '<div class="flow-k mono">' + esc(s.k) + '</div>' +
         '<div class="flow-t">' + ((s.st === 'ok' || s.st === 'fail') ? fmt(s.ev.ts, false).slice(-8) + (s.gap != null ? '<span class="muted">　+' + fmtDur(s.gap) + '</span>' : '') :
           s.st === 'order' ? '出現在 ' + fmt(s.ev.ts, false).slice(-8) : '—') + '</div>' +
-        '<div class="flow-s"><b class="fi"' + (s2.color ? ' style="color:' + s2.color + '"' : '') + '>' + s2.icon + '</b>' + s2.label + '</div></div>';
+        '<div class="flow-s"><b class="fi"' + (s2.color ? ' style="color:' + s2.color + '"' : '') + '>' + s2.icon + '</b>' + s2.label +
+        (s.ev && s.ev.synth && (s.st === 'ok' || s.st === 'fail') ? ' <span class="muted small" title="CMD 沒有這筆，用 ' + s.ev.synth + ' 補上">來自 ' + s.ev.synth + '</span>' : '') + '</div></div>';
     }).join('');
     const notes = [];
-    if (F.retries) notes.push('進站 ' + (F.retries + 1) + ' 次（' + (F.runFail ? '有 ' + F.runFail + ' 筆 RUN_FAIL，' : '') + '中斷後重新上機），比對的是最後一次');
+    if (F.retries) notes.push('進站 ' + (F.retries + 1) + ' 次（' + (F.runFail ? '有 ' + F.runFail + ' 筆 RUN_FAIL，' : '') + '中斷後重新上機），比對的是第 ' + ((L.mainAttempt || 0) + 1) + ' 次，詳見上面「上機紀錄」');
+    if (L.supplemented && L.supplemented.length) notes.push('CMD 沒有記到部分步驟（例如 CMD 檔比較早結束），已用 ' + L.supplemented.join('、') + ' 補上，步驟上標「來自 …」');
     if (F.steps.some(s => s.st === 'before')) notes.push('這個批號在 log 開始前就已經在處理，前面的步驟看不到');
     if (F.steps.some(s => s.st === 'pending')) notes.push('後面的步驟還沒出現：可能還在作業，或 log 在這之前就結束了');
     return '<div class="flow"><div class="flow-head"><h3>流程檢查　<span class="muted">依「' + esc(F.label) + '」標準流程比對</span></h3>' + flowBadge(F.vst, F.verdict) + '</div>' +
@@ -931,6 +1103,9 @@
   function stepInfo(e) {
     const d = e.data || {};
     if (e.tag === 'JOB_STATUS') return '';
+    if (e.tag === 'FUNCTION_EXECUTION' && d.FUNCTION_TYPE === 'MVIN_RESULT')
+      return '連動機台 ' + (d.SEND_MQ_LOCATION || '?') + ' 進站結果 ' + (d.SEND_RESULT_VALUE || '?') + (d.CASSETTEID ? '　盒號 ' + d.CASSETTEID : d.SEND_RESULT_VALUE === 'True' ? '' : '　沒有帶盒號');
+    if (e.tag === 'FUNCTION_EXECUTION' && d.SEND_MQ_LOCATION) return (d.FUNCTION_TYPE || '') + '　連動機台 ' + d.SEND_MQ_LOCATION + (d.CASSETTEID ? '　盒號 ' + d.CASSETTEID : '');
     if (e.tag === 'CASSETTE_FUNCTION' || e.tag === 'FUNCTION_EXECUTION') return (d.ACTION || d.FUNCTION_TYPE || '') + (d.CASSETTEID ? '　盒號 ' + d.CASSETTEID : '');
     const kv = Object.entries(d).filter(([k, v]) => v != null && v !== '' && v !== 'NA' && !STEP_SKIP_KEYS.test(k) && String(v).length < 60);
     return kv.slice(0, 5).map(([k, v]) => k + '=' + v).join('　') || '';
@@ -938,7 +1113,19 @@
 
   function buildSteps(L) {
     const items = [];
-    for (const e of L.events) {
+    const looseInfo = new Map((L.loose || []).map(x => [x.e.id, x]));
+    const evs = looseInfo.size ? L.events.concat((L.loose || []).map(x => x.e)).sort((a, b) => a.ts - b.ts) : L.events;
+    for (const e of evs) {
+      const lx = looseInfo.get(e.id);
+      const n0 = items.length;
+      stepPush(items, e);
+      if (lx) { if (items.length > n0) items[items.length - 1].loose = lx; else { const t = items.find(x => x.res && x.res.ev === e); if (t && !t.loose) t.resLoose = lx; } }
+    }
+    return finishSteps(L, items);
+  }
+
+  function stepPush(items, e) {
+    {
       if (e.tag === 'REPORT_MSG') {
         const m = e.title.match(/^EAP_(\S+)\s*(.*)$/);
         const name = m ? m[1] : 'REPORT_MSG', rest = m ? m[2].trim() : e.title;
@@ -946,17 +1133,25 @@
         const res = { ok, msg: rest.replace(new RegExp('^EAP_' + name + '_?'), ''), ev: e };
         const tgt = [...items].reverse().find(x => !x.sml && !x.res && e.ts - x.ev.ts <= 60000 && normTag(x.ev.tag === 'JOB_STATUS' ? (x.ev.data || {}).JOB_STATUS : x.ev.tag) === normTag(name));
         if (tgt) tgt.res = res; else items.push({ ev: e, tag: name, res });
-        continue;
+        return;
       }
       if (e.tag === 'WAFER_COUNT') {
         const p = items[items.length - 1], slot = ((e.data || {}).Slot_Info || '').split('.').pop();
-        if (p && p.tag === 'WAFER_COUNT' && e.ts - p.ev.ts < 30000) { p.slots.push(slot); continue; }
+        if (p && p.tag === 'WAFER_COUNT' && e.ts - p.ev.ts < 30000) { p.slots.push(slot); return; }
         items.push({ ev: e, tag: 'WAFER_COUNT', slots: [slot] });
-        continue;
+        return;
       }
-      const tag = e.tag === 'JOB_STATUS' ? (e.data || {}).JOB_STATUS || e.tag : e.tag;
-      items.push({ ev: e, tag, res: e.cat === 'fail' ? { ok: false, msg: e.title, ev: e } : null });
+      const d = e.data || {};
+      const tag = e.tag === 'JOB_STATUS' ? d.JOB_STATUS || e.tag : e.tag;
+      let res = e.cat === 'fail' ? { ok: false, msg: e.title, ev: e } : null;
+      if (e.tag === 'FUNCTION_EXECUTION' && d.FUNCTION_TYPE === 'MVIN_RESULT')
+        res = d.SEND_RESULT_VALUE === 'True' ? { ok: true, msg: '', ev: e } : { ok: false, msg: d.SEND_MQ_LOCATION + ' 回覆進站不通過' + (d.CASSETTEID ? '' : '，沒有帶盒號'), ev: e };
+      if (e.tag === 'EQP_MSG' && /fail|error|NG\b|不|無法/i.test(e.title)) res = { ok: false, msg: '', ev: e };
+      items.push({ ev: e, tag, res });
     }
+  }
+
+  function finishSteps(L, items) {
     // 機台端的重要事件（SML），只取帶這個盒號、而且不是別批 Control Job 的
     const boxes = [...L.cassettes];
     const lo = L.first - 5 * MIN, hi = L.last + 5 * MIN;
@@ -964,6 +1159,7 @@
       if (e.src !== 'SML' || e.tag !== 'S6F11' || !SML_MILESTONE.has(String(e.ceid)) || e.ts < lo || e.ts > hi) continue;
       if (!boxes.some(b => e.text.includes("'" + b + "'"))) continue;
       if (/'CJ-/.test(e.text) && !e.text.includes("'CJ-" + L.lot + "'")) continue;
+      if (L.events.some(x => x.synth === 'SML' && x.id === e.id)) continue;
       items.push({ ev: e, tag: 'CEID ' + e.ceid, sml: true });
     }
     items.sort((a, b) => a.ev.ts - b.ev.ts);
@@ -973,10 +1169,18 @@
   }
 
   function stepsTable(L) {
-    const items = buildSteps(L);
+    const all = buildSteps(L), A = L.attempts || [];
+    const multi = A.length > 1;
+    const items = multi ? all.filter(x => attemptOf(L, x.ev.ts) === L.mainAttempt) : all;
     let cur = 0, rows = '';
-    const phStart = {};
-    items.forEach(x => { if (phStart[x.phase] == null) phStart[x.phase] = x.ev.ts; });
+    // 其他次上機（通常是失敗的）：每次收成一個可展開的區塊，放在對應的時間位置
+    const other = multi ? A.map((a, i) => i === L.mainAttempt ? null : { a, items: all.filter(x => attemptOf(L, x.ev.ts) === i) }).filter(Boolean) : [];
+    const otherBlock = o => '<tr class="phase-row"><td colspan="5"><details class="inline"><summary><b>第 ' + o.a.n + ' 次上機</b> ' + flowBadge(o.a.st, o.a.label) +
+      ' <span class="muted">' + fmt(o.a.ts, false).slice(-8) + '，' + o.items.length + ' 個步驟' + (o.a.reason ? '，' + esc(o.a.reason) : '') + '</span>' + (o.a.detail ? ' <b style="color:var(--c-fail)">→ ' + esc(o.a.detail) + '</b>' : '') + '</summary>' +
+      '<table class="steps"><tbody>' + o.items.map(stepRow).join('') + '</tbody></table></details></td></tr>';
+    const before = other.filter(o => o.a.n - 1 < L.mainAttempt), after = other.filter(o => o.a.n - 1 > L.mainAttempt);
+    if (multi) rows += '<tr class="phase-row"><td colspan="5"><b>第 ' + (L.mainAttempt + 1) + ' 次上機</b> <span class="muted">（共 ' + A.length + ' 次，下面是這次的步驟）</span></td></tr>';
+    rows = before.map(otherBlock).join('') + rows;
     for (const x of items) {
       if (x.phase !== cur) {
         cur = x.phase;
@@ -984,12 +1188,24 @@
         const span = n.length ? n[n.length - 1].ev.ts - n[0].ev.ts : 0;
         rows += '<tr class="phase-row"><td colspan="5"><b>' + PHASES[cur] + '</b> <span class="muted">' + n.length + ' 個步驟' + (span ? '，' + fmtDur(span) : '') + '</span></td></tr>';
       }
+      rows += stepRow(x);
+    }
+    rows += after.map(otherBlock).join('');
+    return '<p class="desc">CMD 的每個步驟一列，結果回報（REPORT_MSG）合併到對應步驟，Trace 劇本收成一個按鈕；另外列出帶這個盒號的機台事件（SML）。' + (multi ? '上機好幾次時，其他次收在可展開的區塊裡。' : '') + '要看每一行原文請切到「原始紀錄」，或點列看前後 30 秒。</p>' +
+      '<div class="tbl-wrap"><table class="steps"><thead><tr><th>時間</th><th>步驟</th><th>重點</th><th>結果</th><th>劇本（Trace）</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+
+  function stepRow(x) {
       const e = x.ev;
       let name, info;
       if (x.sml) { name = srcTag('SML') + ' ' + esc(ceidName(e.ceid) || '機台事件') + ' <span class="muted mono small">' + esc(x.tag) + '</span>'; info = ''; }
       else {
         name = '<b>' + esc(STEP_NAME[x.tag] || (x.tag === 'JOB_START' ? '作業開始' : x.tag === 'JOB_END' ? '作業結束' : x.tag)) + '</b> <span class="muted mono small">' + esc(x.tag) + '</span>';
-        info = x.slots ? x.slots.length + ' 片：' + x.slots.join(', ') : (e.tag === 'REPORT_MSG' ? '' : stepInfo(e));
+        info = x.slots ? x.slots.length + ' 片：' + x.slots.join(', ') : e.synth ? e.title : (e.tag === 'REPORT_MSG' ? '' : stepInfo(e));
+        if (e.synth) name += ' <span class="badge" title="CMD 沒有這筆">來自 ' + e.synth + '</span>';
+        const lx = x.loose || x.resLoose;
+        if (lx) name += ' <span class="badge" title="這筆 CMD 沒有帶批號，' + esc(lx.how) + '歸到這批' + (lx.amb ? '；同時段還有 ' + esc(lx.amb.join('、')) : '') + '">' +
+          (lx.amb ? '⚠ 可能是另一批' : lx.how) + '</span>';
       }
       let res = '';
       if (x.res) {
@@ -999,14 +1215,11 @@
       }
       let run = '';
       if (!x.sml) {
-        const r = runsForEvent(e)[0];
+        const r = e.run || (e.synth === 'SML' ? null : runsForEvent(e)[0]);
         if (r) run = '<button class="linkbtn" data-act="runopen" data-run="' + r.id + '" title="打開劇本的 Trace 紀錄">' + runBadge(r.st) + ' ' + (r.dur != null ? fmtDur(r.dur) : '') + '</button>';
       }
-      rows += '<tr class="click" data-act="ctx" data-id="' + e.id + '"><td class="time">' + fmt(e.ts, false).slice(-8) + '</td><td class="nowrap">' + name + '</td>' +
+      return '<tr class="click" data-act="ctx" data-id="' + e.id + '"><td class="time">' + fmt(e.ts, false).slice(-8) + '</td><td class="nowrap">' + name + '</td>' +
         '<td class="wrap small">' + esc(info) + '</td><td>' + res + '</td><td class="nowrap">' + run + '</td></tr>';
-    }
-    return '<p class="desc">CMD 的每個步驟一列，結果回報（REPORT_MSG）合併到對應步驟，Trace 劇本收成一個按鈕；另外列出帶這個盒號的機台事件（SML）。要看每一行原文請切到「原始紀錄」，或點列看前後 30 秒。</p>' +
-      '<div class="tbl-wrap"><table class="steps"><thead><tr><th>時間</th><th>步驟</th><th>重點</th><th>結果</th><th>劇本（Trace）</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
   }
 
   // 晶圓進度：SML CEID 10（每片完成，帶片號和序號）；沒有 SML 時用 CMD E142_OTHER_INFO_INSERT（每片一筆，推測）
@@ -1063,7 +1276,7 @@
     const q = S.lotView.q.trim().toLowerCase();
     const lots = S.lots.filter(L => !q || [L.lot, ...L.cassettes, L.recipe || '', ...L.eqps].join(' ').toLowerCase().includes(q));
     const rows = lots.map(L => '<tr class="click' + (S.lotView.sel === L.lot ? ' open' : '') + '" data-act="lotrow" data-lot="' + esc(L.lot) + '">' +
-      '<td class="mono nowrap"><b>' + esc(L.lot) + '</b></td><td class="mono">' + esc([...L.cassettes].join(', ')) + '</td>' +
+      '<td class="mono nowrap"><b>' + esc(L.lot) + '</b>' + (L.attempts.length > 1 ? ' <span class="badge flow-missing" title="同一批上機 ' + L.attempts.length + ' 次">重上 ' + (L.attempts.length - 1) + ' 次</span>' : '') + '</td><td class="mono">' + esc([...L.cassettes].join(', ')) + '</td>' +
       '<td>' + esc([...L.ports].join(', ')) + '</td><td class="mono">' + esc([...L.eqps].join(', ') || '—') + '</td>' +
       '<td class="mono recipe">' + esc(L.recipe || '—') + '</td><td>' + esc(L.oper || '—') + '</td><td class="num">' + esc(L.qty || '—') + '</td>' +
       '<td class="time">' + (L.mvin ? fmt(L.mvin, false) : '—') + '</td><td class="time">' + (L.mvout ? fmt(L.mvout, false) : '—') + '</td>' +
@@ -1086,10 +1299,10 @@
         '<td>' + catBadge(e.cat) + '</td><td class="mono">' + esc(e.tag) + '</td><td class="wrap">' + esc(e.title) + '</td></tr>').join('');
       detail = '<div class="card"><div class="card-head"><div><h2>批號 ' + esc(L.lot) + ' 的處理過程</h2>' +
         '<p class="desc">盒號 ' + esc([...L.cassettes].join(', ')) + '　Recipe ' + esc(L.recipe || '—') + '　' + esc(L.status) +
-        (L.dur != null ? '　進站到出站 ' + fmtDur(L.dur) : '') + '。點任一列可到時間軸看前後 30 秒。</p>' +
+        (L.dur != null ? '　進站到出站 ' + fmtDur(L.dur) : '') + (L.attempts.length > 1 ? '（第 ' + (L.mainAttempt + 1) + ' 次上機，共 ' + L.attempts.length + ' 次）' : '') + '。點任一列可到時間軸看前後 30 秒。</p>' +
         '<p class="desc">上下貨方式：' + modeBadge(L.mode) + (L.mode && L.mode.why ? ' <span class="muted">' + esc(L.mode.why) + '</span>' : '') + '</p></div>' +
         '<div class="filters" style="margin:0"><button class="btn small" data-act="lottl" data-lot="' + esc(L.lot) + '">在時間軸查看</button></div></div>' +
-        flowCard(L) + jobCard(L) + gbCard(L) + scanCard(L) + waferCard(L) + alarmCard(L) +
+        attemptCard(L) + flowCard(L) + jobCard(L) + gbCard(L) + scanCard(L) + waferCard(L) + alarmCard(L) +
         '<div class="flow"><div class="flow-head"><h3>處理紀錄</h3><div class="seg">' +
         '<button class="btn small' + (S.lotView.raw ? '' : ' on') + '" data-act="lotmode" data-mode="steps">精簡步驟</button>' +
         '<button class="btn small' + (S.lotView.raw ? ' on' : '') + '" data-act="lotmode" data-mode="raw">原始紀錄</button></div></div>' +
