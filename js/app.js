@@ -361,6 +361,329 @@
     }
   }
 
+  /* ---------- 和成功批比對 ----------
+     把一次上機的 CMD、SML（CEID / SxFy）、Trace（劇本＋走過的元件）各整理成一串步驟，
+     和參考批（成功）用最長共同子序列對齊，標出：結果不同、缺少、多出來、劇本路徑不同、花比較久、log 沒涵蓋 */
+  const CMP_RUN_SKIP = new Set(['RTM_LIGHTTOWER', 'HeartBeat', 'ALARM_REPORT', 'SET_PORT_INFO', 'DATA_TO_MQ_HB', 'ADC_UPLOAD', 'PrimaryIn', 'SYSTEM']);
+  const CMP_SML_TAGS = new Set(['S3F17', 'S16F11', 'S16F15', 'S14F9', 'S10F3', 'S2F41', 'S2F49', 'S3F27', 'S3F25']);
+  const CMP_SRC = { CMD: 'CMD', SML: 'SML', TRACE: 'Trace' };
+
+  function cmpWindow(L, i) {
+    const A = L.attempts || [];
+    if (!A.length) return { lo: L.first - MIN, hi: L.last + MIN, base: L.mvin != null ? L.mvin : L.first };
+    return { lo: i ? A[i].ts - 500 : L.first - MIN, hi: i < A.length - 1 ? A[i + 1].ts - 500 : L.last + MIN, base: A[i].ts };
+  }
+
+  // 每批一定不同的值先換掉：批號、盒號、Port、TransferJobID 等長串數字
+  function mkNorm(L) {
+    return s => {
+      s = String(s == null ? '' : s); s = s.split(L.lot).join('‹批號›'); for (const c of L.cassettes) s = s.split(c).join('‹盒號›');
+      return s.replace(/(^|[^A-Za-z0-9])P0\d(?![0-9])/g, '$1P‹Port›').replace(/\bPort[A-D]\b/g, 'Port‹›').replace(/\d{8,}/g, '‹編號›');
+    };
+  }
+
+  /* SML 訊息內容解析成樹：<L [n] 是清單，其他（A、U1、U4、B、BOOLEAN…）是值；/* Name=… *\/ 有名稱的話一起記 */
+  function smlTree(text) {
+    const root = { t: 'L', n: 0, c: [] }, stack = [root];
+    for (const line of String(text).split('\n')) {
+      const t = line.trim();
+      if (!t) continue;
+      if (/^>\s*\.?$/.test(t)) { if (stack.length > 1) stack.pop(); continue; }
+      const m = t.match(/^<(\w+)\s*\[(\d+)\]\s*(.*)$/);
+      if (!m) continue;
+      const name = ((t.match(/Name=([^,*]*)/) || [])[1] || '').trim();
+      const rest = m[3].replace(/\/\*.*\*\/\s*$/, '').trim();
+      const parent = stack[stack.length - 1];
+      if (m[1] === 'L') {
+        const node = { t: 'L', n: +m[2], c: [], name };
+        parent.c.push(node);
+        if (!rest.startsWith('>')) stack.push(node);
+      } else {
+        let v = rest.replace(/>\s*$/, '').trim();
+        if (/^'.*'$/.test(v)) v = v.slice(1, -1);
+        parent.c.push({ t: m[1], n: +m[2], v, name });
+      }
+    }
+    return root.c[0] || null;
+  }
+
+  /* 兩則訊息內容逐項比對。major：少報／多報項目、成功批有值這批是空的、型別不同；minor：值不同（時間、片號等通常本來就不同） */
+  function smlTreeDiff(a, b, na, nb) {
+    const major = [], minor = [];
+    const walk = (x, y, path) => {
+      if (!x || !y) return;
+      if (x.t !== y.t) { major.push({ path, what: '型別不同', a: x.t, b: y.t }); return; }
+      if (x.t === 'L') {
+        // 子項都是 [名稱, 值] 的清單（例如 ToolName、SerialNumber、Version）：用名稱對，少哪一個、哪一個是空的才不會錯位
+        const pairKey = n => n.t === 'L' && n.c.length === 2 && n.c[0].t === 'A' && /^[A-Za-z_]+$/.test(n.c[0].v) ? n.c[0].v : null;
+        const kx = x.c.map(pairKey), ky = y.c.map(pairKey);
+        if (x.c.length && kx.every(Boolean) && ky.every(Boolean) && new Set(kx).size === kx.length) {
+          const my = new Map(y.c.map((n, i) => [ky[i], n]));
+          x.c.forEach((n, i) => {
+            const p = path ? path + '›' + kx[i] : kx[i];
+            if (!my.has(kx[i])) major.push({ path: p, what: '少報這一項', a: n.c[1].t === 'L' ? n.c[1].c.length + ' 項' : n.c[1].v, b: '（沒有）' });
+            else walk(n.c[1], my.get(kx[i]).c[1], p);
+          });
+          ky.forEach((k, i) => { if (!kx.includes(k)) major.push({ path: path ? path + '›' + k : k, what: '多報這一項', a: '（沒有）', b: y.c[i].c[1].t === 'L' ? y.c[i].c[1].c.length + ' 項' : y.c[i].c[1].v }); });
+          return;
+        }
+        if (x.c.length !== y.c.length) major.push({ path, what: y.c.length < x.c.length ? '少報 ' + (x.c.length - y.c.length) + ' 項' : '多報 ' + (y.c.length - x.c.length) + ' 項', a: x.c.length + ' 項', b: y.c.length + ' 項' });
+        const k = Math.min(x.c.length, y.c.length);
+        // [名稱, 值] 這種成對的清單，用名稱當路徑比較好懂
+        const keyed = x.c.length === 2 && x.c[0].t === 'A' && /^[A-Za-z_]+$/.test(x.c[0].v) && y.c[0] && y.c[0].t === 'A';
+        for (let i = 0; i < k; i++) {
+          const seg = keyed && i === 1 ? x.c[0].v : (x.c[i].name || String(i + 1));
+          // 名稱是純英文標籤（ToolName、SerialNumber…）才當成「項目名稱不同」；其他（批號、路徑…）當一般值
+          if (keyed && i === 0 && x.c[0].v !== y.c[0].v && /^[A-Za-z_]+$/.test(x.c[0].v) && /^[A-Za-z_]+$/.test(y.c[0].v)) { major.push({ path: path ? path + '›' + seg : seg, what: '項目名稱不同', a: x.c[0].v, b: y.c[0].v }); continue; }
+          walk(x.c[i], y.c[i], path ? path + '›' + seg : seg);
+        }
+        return;
+      }
+      const va = na(x.v), vb = nb(y.v);
+      if (x.n > 0 && y.n === 0) major.push({ path, what: '這批是空值', a: x.v, b: '（空）' });
+      else if (va !== vb) minor.push({ path, a: x.v, b: y.v });
+    };
+    walk(a, b, '');
+    return { major, minor };
+  }
+
+  // 主機送出的指令找機台的回覆（同 TID、Function + 1）
+  function smlReply(e) {
+    const m = e.tag.match(/^S(\d+)F(\d+)$/);
+    if (!m || !e.tid) return null;
+    const want = 'S' + m[1] + 'F' + (+m[2] + 1);
+    return (S.tidIdx.get(e.tid) || []).find(x => x.src === 'SML' && x.tag === want && Math.abs(x.ts - e.ts) < 60000) || null;
+  }
+  const smlLeaves = t => !t ? [] : t.t === 'L' ? t.c.flatMap(smlLeaves) : [t.v];
+
+  function cmpItems(L, i) {
+    const W = cmpWindow(L, i), out = { CMD: [], SML: [], TRACE: [] };
+    const ids = [L.lot, ...L.cassettes].filter(Boolean);
+    const norm = mkNorm(L);
+    const inW = ts => ts >= W.lo && ts < W.hi;
+    // CMD（含歸進來的不帶批號紀錄）
+    const cmdEvs = L.events.filter(e => e.src === 'CMD' && inW(e.ts)).concat((L.loose || []).map(x => x.e).filter(e => inW(e.ts))).sort((a, b) => a.ts - b.ts);
+    for (const e of cmdEvs) {
+      const d = e.data || {};
+      const key = e.tag === 'JOB_STATUS' ? 'JOB_STATUS ' + (d.JOB_STATUS || '') : e.tag === 'REPORT_MSG' ? 'REPORT_MSG ' + (d.EVENT || '') :
+        e.tag === 'FUNCTION_EXECUTION' ? 'FUNCTION_EXECUTION ' + (d.FUNCTION_TYPE || '') + (d.SEND_MQ_LOCATION ? ' ' + d.SEND_MQ_LOCATION : '') :
+        e.tag === 'CASSETTE_FUNCTION' ? e.tag + ' ' + (d.ACTION || '') : e.tag;
+      let val = '';
+      if (e.tag === 'REPORT_MSG') val = (d.ACTION_RESULT || d.STATUS || '') + ' ' + norm(d.MESSAGE);
+      else if (d.FUNCTION_TYPE === 'MVIN_RESULT') val = (d.SEND_RESULT_VALUE || '') + (d.CASSETTEID ? '' : '，沒有盒號');
+      else if (e.tag === 'EQP_MSG') val = norm(d.MESSAGE || d.ErrorMessage || e.title);
+      else if (e.cat === 'fail') val = 'FAIL ' + norm(d.MESSAGE || e.title);
+      const short = key.replace(/^REPORT_MSG EAP_/, '回報 ').replace(/^FUNCTION_EXECUTION /, '');
+      out.CMD.push({ key, label: (STEP_NAME[e.tag] || '') + ' ' + short, val: val.trim(), ts: e.ts, id: e.id, bad: e.cat === 'fail' || /\bFALSE\b|FAIL/i.test(val) });
+    }
+    // SML：帶這批批號／盒號的事件與指令；機台警報依時間
+    for (const e of S.ev) {
+      if (e.src !== 'SML' || !inW(e.ts)) continue;
+      if (e.tag === 'S5F1') { if (e.alid) out.SML.push({ key: 'S5F1 ALID ' + e.alid, label: '機台警報 ALID ' + e.alid, val: '', ts: e.ts, id: e.id, bad: true }); continue; }
+      if (e.tag !== 'S6F11' && !CMP_SML_TAGS.has(e.tag)) continue;
+      if (!ids.some(x => e.text.includes(x))) continue;
+      if (/'CJ-/.test(e.text) && !e.text.includes("'CJ-" + L.lot + "'") && !ids.slice(1).some(c => e.text.includes("'" + c + "'"))) continue;
+      const key = e.tag === 'S6F11' ? 'CEID ' + e.ceid : e.tag;
+      out.SML.push({ key, label: e.tag === 'S6F11' ? (ceidName(e.ceid) || '機台事件') + '（CEID ' + e.ceid + '）' : e.tag + ' ' + (e.title || '').replace(/^S\d+F\d+\s*/, '').slice(0, 40), val: '', ts: e.ts, id: e.id, e });
+      // 指令的回覆：比 ACK 等回傳值
+      if (e.tag !== 'S6F11') {
+        const rp = smlReply(e);
+        // 只比 ACK、True／False 這類代碼，不比回覆裡的批號、物件名稱
+        if (rp) { const t = smlTree(rp.text); out.SML.push({ key: 'REPLY ' + e.tag, label: '回覆 ' + rp.tag + '（' + e.tag + '）', val: smlLeaves(t).filter(v => /^(\d{1,3}|true|false)$/i.test(v)).join(', '), ts: rp.ts + 1, id: rp.id, e: rp }); }
+        else if (e.tid) out.SML.push({ key: 'REPLY ' + e.tag, label: '回覆（' + e.tag + '）', val: '沒有回覆', ts: e.ts + 1, id: e.id, bad: true });
+      }
+    }
+    // Trace：開頭變數帶這批批號／盒號的劇本
+    for (const r of S.runs || []) {
+      if (!inW(r.ts) || CMP_RUN_SKIP.has(r.name)) continue;
+      const head = (r.lines[0] && r.lines[0].text) || '';
+      if (!ids.some(x => head.includes(x))) continue;
+      const path = r.path.filter(c => !/^ScenarioEnd/.test(c));
+      out.TRACE.push({ key: r.name, label: '劇本 ' + r.name, val: r.st.k === 'ok' ? '' : r.st.k, ts: r.ts, run: r, dur: r.dur, path, bad: r.st.k === 'fail' });
+    }
+    // 連續相同的步驟合成一筆（例如每片一次的 CEID 10、WAFER_COUNT）
+    for (const s of Object.keys(out)) {
+      const a = [];
+      for (const x of out[s]) {
+        const p = a[a.length - 1];
+        if (p && p.key === x.key && p.val === x.val && !x.run) { p.n++; if (x.e) p.evs.push(x.e); continue; }
+        a.push(Object.assign(x, { n: 1, off: x.ts - W.base, evs: x.e ? [x.e] : [] }));
+      }
+      a.forEach((x, k) => { x.gap = k ? x.ts - a[k - 1].ts : null; });
+      out[s] = a;
+    }
+    out.W = W; out.norm = norm;
+    return out;
+  }
+
+  function lcsAlign(A, B) {
+    const n = A.length, m = B.length, dp = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
+      dp[i][j] = A[i].key === B[j].key ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    const rows = [];
+    let i = 0, j = 0;
+    while (i < n || j < m) {
+      if (i < n && j < m && A[i].key === B[j].key) rows.push({ a: A[i++], b: B[j++] });
+      else if (j < m && (i >= n || dp[i][j + 1] >= dp[i + 1][j])) rows.push({ a: null, b: B[j++] });
+      else rows.push({ a: A[i++], b: null });
+    }
+    return rows;
+  }
+
+  // 這批這個來源在某個時間有沒有 log
+  function cmpCovered(src, L, ts) {
+    if (src === 'TRACE') return covered(ts);
+    if (src === 'SML') return smlCovered(ts);
+    const files = new Set(L.events.filter(e => e.src === 'CMD').map(e => e.file));
+    const evs = S.ev.filter(e => e.src === 'CMD' && files.has(e.file));
+    return evs.length && ts >= evs[0].ts - MIN && ts <= evs[evs.length - 1].ts + MIN;
+  }
+
+  function compareLots(L, i, R, j) {
+    const a = cmpItems(R, j), b = cmpItems(L, i), res = {};
+    for (const s of ['CMD', 'SML', 'TRACE']) {
+      let rows = lcsAlign(a[s], b[s]);
+      // 順序前後顛倒（例如兩台連動機台誰先回覆）的同一個步驟：把「缺少」和「多出來」配成一對
+      for (const r of rows) {
+        if (r.a || !r.b) continue;
+        const m = rows.find(x => x.a && !x.b && x.a.key === r.b.key);
+        if (m) { r.a = m.a; m.dead = true; }
+      }
+      rows = rows.filter(r => !r.dead);
+      // 缺少的步驟「應該發生」的時間：上一個對到的步驟加上成功批的間隔（比直接用進站後幾分鐘準，等待時間不同也不會偏掉）
+      let la = null, lb = null;
+      for (const r of rows) {
+        if (r.a && r.b) { la = r.a; lb = r.b; }
+        else if (r.a) r.est = lb ? lb.ts + (r.a.ts - la.ts) : b.W.base + r.a.off;
+      }
+      const lastB = rows.reduce((k, r, idx) => r.b ? idx : k, -1);
+      const att = (L.attempts || [])[i];
+      const open = !att ? L.jobEnd == null && L.mvout == null : att.st === 'pending';
+      rows.forEach((r, idx) => { r.tail = idx > lastB; });
+      for (const r of rows) {
+        if (r.a && r.b) {
+          // SML 訊息內容逐項比（重複的事件一筆對一筆比）
+          if (s === 'SML' && !r.a.key.startsWith('REPLY') && r.a.evs.length && r.b.evs.length) {
+            r.issues = []; r.minor = [];
+            const k = Math.min(r.a.evs.length, r.b.evs.length, 20);
+            for (let q = 0; q < k; q++) {
+              const d = smlTreeDiff(smlTree(r.a.evs[q].text), smlTree(r.b.evs[q].text), a.norm, b.norm);
+              const tag = k > 1 ? '第 ' + (q + 1) + ' 次：' : '';
+              d.major.forEach(x => r.issues.push(Object.assign(x, { inst: tag, ea: r.a.evs[q], eb: r.b.evs[q] })));
+              d.minor.forEach(x => r.minor.push(Object.assign(x, { inst: tag })));
+            }
+          }
+          if (r.a.val !== r.b.val) { r.d = 'value'; r.why = '成功批「' + (r.a.val || '正常') + '」，這批「' + (r.b.val || '正常') + '」'; }
+          else if (r.a.path && r.b.path && r.a.path.join('>') !== r.b.path.join('>')) {
+            let k = 0; while (k < r.a.path.length && r.a.path[k] === r.b.path[k]) k++;
+            r.d = 'path'; r.why = (k ? '在 ' + r.a.path[k - 1] + ' 之後，' : '') + '成功批走 ' + (r.a.path[k] || '（結束）') + '，這批走 ' + (r.b.path[k] || '（結束）');
+          } else if (r.issues && r.issues.length) {
+            const x = r.issues[0];
+            r.d = 'content'; r.why = x.inst + (x.path || '整則訊息') + ' ' + x.what + '（成功批 ' + x.a + '，這批 ' + x.b + '）' + (r.issues.length > 1 ? '，共 ' + r.issues.length + ' 處' : '') +
+              (r.a.n !== r.b.n ? '；次數也不同：成功批 ' + r.a.n + ' 次，這批 ' + r.b.n + ' 次' : '');
+          } else if (r.a.n !== r.b.n) { r.d = 'count'; r.why = '成功批 ' + r.a.n + ' 次，這批 ' + r.b.n + ' 次'; }
+          else if (r.a.gap != null && r.b.gap != null && r.b.gap > 3 * r.a.gap && r.b.gap - r.a.gap > MIN) { r.d = 'time'; r.why = '和上一步隔 ' + fmtDur(r.b.gap) + '，成功批 ' + fmtDur(r.a.gap); }
+          else if (r.a.dur != null && r.b.dur != null && r.b.dur > 3 * r.a.dur && r.b.dur - r.a.dur > 30000) { r.d = 'time'; r.why = '劇本花 ' + fmtDur(r.b.dur) + '，成功批 ' + fmtDur(r.a.dur); }
+          else r.d = 'same';
+        } else if (r.a) {
+          r.d = !cmpCovered(s, L, r.est) ? 'nocov' : open && r.tail ? 'notyet' : 'missing';
+          r.why = r.d === 'nocov' ? '這批這段時間沒有 ' + CMP_SRC[s] + ' log，無法確認' : r.d === 'notyet' ? '這批還在作業或 log 已結束' : '';
+        } else {
+          r.d = 'extra';
+          // 成功批沒有對應的那一筆（例如片數比較多，多出來的 CEID 10、2），內容拿成功批同一種事件的最後一筆來比
+          const ref = s === 'SML' && r.b.e && !r.b.key.startsWith('REPLY') ? [...a[s]].reverse().find(x => x.key === r.b.key && x.evs.length) : null;
+          if (ref) {
+            const d = smlTreeDiff(smlTree(ref.evs[ref.evs.length - 1].text), smlTree(r.b.evs[0].text), a.norm, b.norm);
+            r.issues = d.major.map(x => Object.assign(x, { inst: '', ea: ref.evs[ref.evs.length - 1], eb: r.b.evs[0] })); r.minor = d.minor.map(x => Object.assign(x, { inst: '' }));
+            if (r.issues.length) { r.d = 'content'; r.why = '成功批的同一種事件比較少次；和它的最後一筆比：' + (r.issues[0].path || '整則訊息') + ' ' + r.issues[0].what + (r.issues.length > 1 ? '，共 ' + r.issues.length + ' 處' : ''); }
+          }
+        }
+        r.off = r.b ? r.b.off : r.a.off;
+      }
+      res[s] = rows;
+    }
+    // 第一個不一樣的地方：依這批的時間順序，優先找結果不同／路徑不同／多出來的失敗
+    const all = ['CMD', 'SML', 'TRACE'].flatMap(s => res[s].map(r => Object.assign(r, { src: s })));
+    // 這批比成功批「好」的不同（成功批有警告、這批正常）排到後面
+    const pri = r => r.d === 'value' && !r.b.val && !r.b.bad ? 3 : r.d === 'value' || r.d === 'path' || r.d === 'content' ? 0 : r.d === 'extra' && r.b.bad ? 0 : r.d === 'missing' ? 1 : r.d === 'extra' ? 2 : r.d === 'count' || r.d === 'time' ? 3 : 9;
+    const cands = all.filter(r => pri(r) < 9).sort((x, y) => x.off - y.off);
+    // 依時間取最早的「結果不同／路徑不同／多出來的失敗／缺少」；都沒有才看次數、時間
+    res.first = cands.find(r => pri(r) <= 1) || cands[0] || null;
+    res.nDiff = all.filter(r => r.d !== 'same' && r.d !== 'nocov' && r.d !== 'notyet').length;
+    res.cov = {
+      SML: [smlCovered(b.W.base), smlCovered(a.W.base)], TRACE: [covered(b.W.base) || covered(b.W.hi - MIN), covered(a.W.base) || covered(a.W.hi - MIN)],
+    };
+    return res;
+  }
+
+  // 比對表裡 SML 內容的細節：少報／空值逐項列出；值不同（時間、片號等）收在另一層
+  function contentDetail(r) {
+    const I = r.issues || [], M = r.minor || [];
+    if (!I.length && !M.length) return '';
+    const tbl = (list, major) => '<table class="mini"><thead><tr><th>位置</th>' + (major ? '<th>差異</th>' : '') + '<th>成功批</th><th>這批</th></tr></thead><tbody>' +
+      list.slice(0, 60).map(x => '<tr><td class="mono small">' + esc(x.inst + (x.path || '整則訊息')) + '</td>' + (major ? '<td class="nowrap"><b style="color:var(--c-fail)">' + esc(x.what) + '</b></td>' : '') +
+        '<td class="mono small wrap">' + esc(String(x.a).slice(0, 80)) + '</td><td class="mono small wrap">' + esc(String(x.b).slice(0, 80)) + '</td></tr>').join('') +
+      (list.length > 60 ? '<tr><td colspan="4" class="muted small">…還有 ' + (list.length - 60) + ' 處</td></tr>' : '') + '</tbody></table>';
+    const raw = I[0] && I[0].ea ? ' <button class="linkbtn small" data-act="ctx" data-id="' + I[0].ea.id + '">成功批原文</button> <button class="linkbtn small" data-act="ctx" data-id="' + I[0].eb.id + '">這批原文</button>' : '';
+    return '<details class="inline"><summary class="small">' + (I.length ? '<b style="color:var(--c-fail)">少報／空值 ' + I.length + ' 處</b>' : '') + (I.length && M.length ? '，' : '') +
+      (M.length ? '<span class="muted">值不同 ' + M.length + ' 個（時間、片號等，多半正常）</span>' : '') + '</summary>' +
+      (I.length ? tbl(I, true) + raw : '') + (M.length ? '<details class="inline"><summary class="small muted">值不同的項目</summary>' + tbl(M, false) + '</details>' : '') + '</details>';
+  }
+
+  // 參考批：同機台、同流程、已出站且流程完整；同 Recipe 優先，Trace／SML 涵蓋情況相同優先，再取時間最近
+  function cmpCandidates(L) {
+    const eq = [...L.eqps];
+    const tcov = covered(L.mvin != null ? L.mvin : L.first);
+    return S.lots.filter(R => R !== L && R.status === '已出站' && R.flow.vst === 'ok' && (!eq.length || eq.some(x => R.eqps.has(x))) && R.flow.mode === L.flow.mode)
+      .map(R => ({ R, score: (R.recipe === L.recipe ? 0 : 1e13) + (covered(R.mvin != null ? R.mvin : R.first) === tcov ? 0 : 1e12) + Math.abs((R.mvin || R.first) - (L.mvin || L.first)) }))
+      .sort((x, y) => x.score - y.score).map(x => x.R);
+  }
+
+  function compareCard(L) {
+    const C = S.lotView.cmp && S.lotView.cmp.lot === L.lot ? S.lotView.cmp : (S.lotView.cmp = { lot: L.lot, ref: null, att: null, all: false });
+    const cands = cmpCandidates(L);
+    const R = cands.find(x => x.lot === C.ref) || cands[0];
+    const A = L.attempts || [];
+    const att = C.att != null && C.att < A.length ? C.att : Math.max(0, A.findIndex((a, i) => a.st === 'missing' && i !== L.mainAttempt) >= 0 ? A.findIndex((a, i) => a.st === 'missing' && i !== L.mainAttempt) : (L.mainAttempt || 0));
+    const head = '<div class="flow-head"><h3>和成功批比對　<span class="muted">CMD、SML（CEID）、Trace 劇本逐步對齊</span></h3></div>';
+    if (!R) return '<div class="flow">' + head + '<p class="desc">找不到可以比對的成功批（同機台、同流程、已出站且流程完整）。</p></div>';
+    const res = compareLots(L, att, R, R.mainAttempt || 0);
+    const sel = '<label class="small">參考批 <select id="cmpRef">' + cands.slice(0, 30).map(x => '<option value="' + esc(x.lot) + '"' + (x === R ? ' selected' : '') + '>' + esc(x.lot) + '　' + fmt(x.mvin || x.first, false) + (x.recipe === L.recipe ? '' : '（Recipe 不同）') + '</option>').join('') + '</select></label>' +
+      (A.length > 1 ? ' <label class="small">這批的 <select id="cmpAtt">' + A.map((a, i) => '<option value="' + i + '"' + (i === att ? ' selected' : '') + '>第 ' + a.n + ' 次上機（' + esc(a.label) + '）</option>').join('') + '</select></label>' : '') +
+      ' <label class="small"><input type="checkbox" id="cmpAll"' + (C.all ? ' checked' : '') + '> 也列出相同的步驟</label>';
+    const D = { same: ['', '相同'], value: ['missing', '結果不同'], path: ['missing', '劇本路徑不同'], missing: ['missing', '缺少'], extra: ['order', '多出來'], count: ['order', '次數不同'], time: ['order', '花比較久'], content: ['missing', '內容不同'], nocov: ['before', '沒有 log'], notyet: ['pending', '還沒到'] };
+    const cell = (x, s) => {
+      if (!x) return '<span class="muted">—</span>';
+      const link = x.run ? '<button class="linkbtn" data-act="runopen" data-run="' + x.run.id + '">' : '<button class="linkbtn" data-act="ctx" data-id="' + x.id + '">';
+      return link + '+' + fmtDur(Math.max(0, x.off)) + '</button>' + (x.n > 1 ? ' ×' + x.n : '') + (x.val ? ' <span class="small' + (x.bad ? '" style="color:var(--c-fail)' : ' muted') + '">' + esc(x.val.slice(0, 80)) + '</span>' : '') +
+        (x.run ? ' ' + runBadge(x.run.st) : '');
+    };
+    const first = res.first;
+    const fx = first && (first.b || first.a);
+    const summary = first ? '<p class="desc"><b style="color:var(--c-fail)">第一個不一樣的地方：</b>' + esc(CMP_SRC[first.src]) + ' ' + esc(fx.label) + ' — ' + esc(D[first.d][1]) + (first.why ? '：' + esc(first.why) : '') + '</p>' :
+      '<p class="desc">' + flowBadge('ok', '和成功批一致') + '</p>';
+    const covNote = [];
+    for (const s of ['SML', 'TRACE']) {
+      const [cb, ca] = res.cov[s];
+      if (!cb && !ca) covNote.push('兩批這段時間都沒有 ' + CMP_SRC[s] + '，沒有比對');
+      else if (!cb) covNote.push('這批這段時間沒有 ' + CMP_SRC[s] + '，參考批的 ' + CMP_SRC[s] + ' 步驟只列出來參考');
+      else if (!ca) covNote.push('參考批那段時間沒有 ' + CMP_SRC[s] + '，建議換一個有 ' + CMP_SRC[s] + ' 的參考批');
+    }
+    const tables = ['CMD', 'SML', 'TRACE'].map(s => {
+      const rows = res[s].filter(r => C.all || r.d !== 'same');
+      const nd = res[s].filter(r => r.d !== 'same' && r.d !== 'nocov' && r.d !== 'notyet').length;
+      if (!res[s].length) return '';
+      return '<details class="scan-detail"' + (nd ? ' open' : '') + '><summary><b>' + CMP_SRC[s] + '</b>　<span class="muted">' + res[s].length + ' 步，' + (nd ? nd + ' 個不同' : '都一樣') + '</span></summary>' +
+        (rows.length ? '<div class="tbl-wrap"><table class="mini"><thead><tr><th>步驟</th><th>成功批 ' + esc(R.lot) + '</th><th>這批 ' + esc(L.lot) + '</th><th>差異</th></tr></thead><tbody>' +
+          rows.map(r => '<tr' + (r === first ? ' style="outline:2px solid var(--c-fail)"' : '') + '><td class="nowrap">' + esc((r.b || r.a).label) + '</td><td>' + cell(r.a, s) + '</td><td>' + cell(r.b, s) + '</td>' +
+            '<td>' + (r.d === 'same' ? '<span class="muted">相同</span>' : flowBadge(D[r.d][0], D[r.d][1])) + (r.why ? ' <span class="small muted">' + esc(r.why) + '</span>' : '') + contentDetail(r) + '</td></tr>').join('') +
+          '</tbody></table></div>' : '<p class="muted small">沒有不同的步驟。</p>') + '</details>';
+    }).join('');
+    return '<div class="flow" id="cmpcard">' + head + '<div class="filters">' + sel + '</div>' + summary +
+      '<p class="muted small">比對 ' + esc(R.lot) + ' 第 ' + ((R.mainAttempt || 0) + 1) + ' 次上機' + (A.length > 1 ? '和這批第 ' + (att + 1) + ' 次上機' : '') + '，共 ' + res.nDiff + ' 個不同。時間是從進站（MVIN）開始算；批號、盒號、時間、TID 不比，定時的心跳、燈號、狀態查詢不列入。' +
+      (covNote.length ? '<br>' + covNote.map(esc).join('；') : '') + '</p>' + tables + '</div>';
+  }
+
   // 一筆時間屬於第幾次上機（index）
   function attemptOf(L, ts) {
     const A = L.attempts || [];
@@ -1302,7 +1625,7 @@
         (L.dur != null ? '　進站到出站 ' + fmtDur(L.dur) : '') + (L.attempts.length > 1 ? '（第 ' + (L.mainAttempt + 1) + ' 次上機，共 ' + L.attempts.length + ' 次）' : '') + '。點任一列可到時間軸看前後 30 秒。</p>' +
         '<p class="desc">上下貨方式：' + modeBadge(L.mode) + (L.mode && L.mode.why ? ' <span class="muted">' + esc(L.mode.why) + '</span>' : '') + '</p></div>' +
         '<div class="filters" style="margin:0"><button class="btn small" data-act="lottl" data-lot="' + esc(L.lot) + '">在時間軸查看</button></div></div>' +
-        attemptCard(L) + flowCard(L) + jobCard(L) + gbCard(L) + scanCard(L) + waferCard(L) + alarmCard(L) +
+        attemptCard(L) + flowCard(L) + compareCard(L) + jobCard(L) + gbCard(L) + scanCard(L) + waferCard(L) + alarmCard(L) +
         '<div class="flow"><div class="flow-head"><h3>處理紀錄</h3><div class="seg">' +
         '<button class="btn small' + (S.lotView.raw ? '' : ' on') + '" data-act="lotmode" data-mode="steps">精簡步驟</button>' +
         '<button class="btn small' + (S.lotView.raw ? ' on' : '') + '" data-act="lotmode" data-mode="raw">原始紀錄</button></div></div>' +
@@ -1882,6 +2205,8 @@
      MVIN 時把 MES 的批號資料寫進 PortX_*，機台事件（PrimaryIn）時讀出來用，盒子移走後清成 0。 */
   const GB_KEY = ['LOTID', 'CASSETTEID', 'PortState', 'Scenario_Next_Index', 'RECIPE', 'WAFERSLOT', 'DEVICE', 'LOTOPER'];
   const GB_NOISE = /^(RTHM_|LT_LotID$)/;
+  // 清空的寫法各機台不同：0、NA、N/A、NULL、NONE、空字串都算「沒有東西」
+  const gbEmpty = v => !v || /^(0|NA|N\/A|NULL|NONE|-)$/i.test(String(v).trim());
 
   function buildGB() {
     const fileEqp = {};
@@ -1891,7 +2216,7 @@
       if (e.src !== 'TRACE' || e.text.indexOf('設定 GB[') < 0) continue;
       for (const m of e.text.matchAll(/設定 GB\[(\w+)\] = "([^"]*)"/g)) {
         const name = m[1], val = m[2];
-        if (/_MACH_NAME$/.test(name) && val && val !== '0' && !fileEqp[e.file]) fileEqp[e.file] = val;
+        if (/_MACH_NAME$/.test(name) && !gbEmpty(val) && !fileEqp[e.file]) fileEqp[e.file] = val;
         const eqp = fileEqp[e.file] || '';
         const pm = name.match(/^(?:TestSch_)?Port([A-D])_(.+)$/);
         const k = eqp + '|' + name, prev = cur.get(k);
@@ -1914,9 +2239,9 @@
     for (const c of changes) {
       c.items.sort((a, b) => (GB_KEY.indexOf(a.field) + 1 || 99) - (GB_KEY.indexOf(b.field) + 1 || 99));
       const lot = c.items.find(x => x.field === 'LOTID');
-      c.lot = lot && lot.val && lot.val !== '0' ? lot.val : '';
-      // 批號被清成 0（盒子移走）
-      c.clear = !!(c.port && lot && !c.lot && ((lot.prev && lot.prev !== '0') || c.items.some(x => x.field === 'PortState' && x.val === 'MATERIAL_REMOVED')));
+      c.lot = lot && !gbEmpty(lot.val) ? lot.val : '';
+      // 批號被清成 0／NA（盒子移走）
+      c.clear = !!(c.port && lot && !c.lot && (!gbEmpty(lot.prev) || c.items.some(x => x.field === 'PortState' && x.val === 'MATERIAL_REMOVED')));
     }
     return { recs, changes };
   }
@@ -1932,7 +2257,7 @@
     const items = recs.map(r => ({ ts: r.ts, r })).concat(cmd.map(e => ({ ts: e.ts, e }))).sort((a, b) => a.ts - b.ts);
     const seen = new Set();
     const lotOf = (eqp, port) => st.get(eqp + '|Port' + String.fromCharCode(64 + +port.replace(/\D/g, '')) + '_LOTID');
-    const empty = v => !v || v === '0';
+    const empty = gbEmpty;
     for (const it of items) {
       if (it.r) {
         const r = it.r;
@@ -2012,7 +2337,7 @@
       const after = ch.filter(c => c.eqp === s.eqp && c.port === s.port && c.ts >= s.ts && (c === s || c.ts > s.ts));
       const end = after.find(c => c !== s && (c.clear || (c.lot && c.lot !== L.lot)));
       const during = after.filter(c => !end || c.ts < end.ts || c === end);
-      const val = f => { let v = ''; during.filter(c => c !== end).forEach(c => c.items.forEach(x => { if (x.field === f && x.val && x.val !== '0') v = x.val; })); return v; };
+      const val = f => { let v = ''; during.filter(c => c !== end).forEach(c => c.items.forEach(x => { if (x.field === f && !gbEmpty(x.val)) v = x.val; })); return v; };
       const box = val('CASSETTEID'), rcp = val('RECIPE');
       const boxOk = !box || L.cassettes.has(box), rcpOk = !rcp || !L.recipe || L.recipe.indexOf(rcp) === 0 || rcp.indexOf(L.recipe) === 0;
       const states = during.flatMap(c => c.items.filter(x => x.field === 'PortState' || x.field === 'Scenario_Next_Index').map(x => ({ c, x })));
@@ -2185,6 +2510,11 @@
     else if (t.id === 'tlFrom') { S.tl.from = fromInput(t.value); S.tl.page = 0; renderTimelineResults(); }
     else if (t.id === 'tlTo') { S.tl.to = fromInput(t.value); S.tl.page = 0; renderTimelineResults(); }
     else if (t.id === 'lotOthers') { S.lotView.withOthers = t.checked; render(); }
+    else if (t.id === 'cmpRef' || t.id === 'cmpAtt' || t.id === 'cmpAll') {
+      const C = S.lotView.cmp;
+      if (t.id === 'cmpRef') C.ref = t.value; else if (t.id === 'cmpAtt') C.att = +t.value; else C.all = t.checked;
+      const y = window.scrollY; render(); window.scrollTo({ top: y });
+    }
     else if (t.id === 'scenSort') { S.scenView.sort = t.value; render(); }
   }
 
