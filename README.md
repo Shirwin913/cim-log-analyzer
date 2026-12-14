@@ -60,7 +60,8 @@
 
 - 成功時回傳 `TransferJobID`，格式是「盒號 8 碼 + 產生時間 yyyyMMddHHmmss + 2 碼」，CMD 也會送 `EAP_DEMAND_PROD TransferJobID_…` / `EAP_TAKEOUT_FOUP TransferJobID_…`。
 - 搬入時派工系統會先送 PRE_RUN_CHECK 請 EAP 檢查，通過後才回傳指令，所以觸發到指令產生約 11–14 秒。
-- 到達：之後第一次讀到這個盒號（SML CEID 87532 / 87561，或 CMD GET_LOT_INFO）；移走：SML CEID 87501 帶這個盒號。
+- 到達：機台回報的盒子到站（Trace／SML 的 MATERIAL_ARRIVED，各機台 CEID 不同），沒有的話依序用 CMD 的 `EAP_FOUP_INSTALL_EQP_CHECK`（到站當下報）、`EAP_FOUP_INSTALL_EQP`（讀到盒號、查完批號才報，比實際放上晚幾秒到十幾秒）；結果欄下方會寫是從哪個事件知道的。移走：SML CEID 87501 帶這個盒號，或機台回報的 MATERIAL_REMOVED。
+- **沒有搬入指令的到站**另外列成「⇣ 到站」：RTD 手動派貨（SELECT 模式，EAP 沒有搬運單，也就沒有 TransferJobID）會在觸發欄列出 RTD 送來的 `PRE_RUN_CHECK`，並寫出派工檢查後多久到站；前 10 分鐘連派工檢查都沒有的，標「可能是人工放上」。同一次到站 Trace 和 SML 各報一次（例如 E0185179 的 87500 和 87532 相差 1 秒）會合併成一筆。E0194456 會先報夾住才報到站，所以另外列出夾住時間，比較接近實際放上的時間。
 - 有 Trace 的時段資料最完整（觸發事件、帶入參數）；沒有 Trace 時改用 CMD 的回報，沒有觸發時間。
 - 產生失敗的搬出指令沒有盒號，依「同機台、在這之前最後有紀錄的批號」對應批號。
 - 批號詳細頁也會列出這個批號的搬運指令。
@@ -110,6 +111,8 @@ CEID 名稱會顯示在時間軸、事件詳細和劇本卡片上，「劇本耗
 
 1. `data/dictionary.js`：自己維護的名稱和說明，`source` 標示 `trace`（Trace 確認過）或 `guess`（推測，待確認）。也可以寫 ALID 的說明。
 2. 字典沒有的，用 Trace 裡「CEID 對應的邏輯元件」自動產生，例如 `LG_ReadyToLoad_87588` → `ReadyToLoad`。
+
+**各機台的 CEID 定義**（「搬運與機台狀態」頁）：同一個 CEID 在不同機台意思不一樣（到站：E0194458 是 8、E0194456 是 13020101、E0185179 是 87500），所以另外依機台整理。來源是 Trace 收到 S6F11 時寫的 `CEID:x 對應的邏輯元件:"LG_…"`（EAP 對這台機台的設定），分類（到站、移走、夾住、鬆開、讀盒號、可上貨／下貨、作業開始／結束、片數…）是從元件名稱判斷的，另外列出 Trace、SML 各出現幾次和第一次出現的時間。SML 只有數字，用和 Trace 重疊最多的機台當作那個 SML 檔的機台；Trace 沒出現過的 CEID 沒有名稱。只會列出這段 log 裡發生過的事件，完整定義要看機台原廠的 GEM／SECS 手冊或 EAP 的設定（Trace 的 Initialize 劇本只記有送 S2F33／S2F35／S2F37，沒有內容）。
 
 檔案內容就是 JSON（外面包一層 `window.CIM_DICT =`，這樣直接開 index.html 也讀得到），用記事本編輯、存檔後重新整理網頁即可。
 

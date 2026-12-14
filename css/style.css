@@ -348,3 +348,8 @@ table.steps tr.phase-row td { background: var(--hover); padding-top: 8px; paddin
 .empty { color: var(--ink-2); padding: 24px; text-align: center; }
 .muted { color: var(--ink-2); }
 .split { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+
+/* 各機台 CEID 定義 */
+.ceid-eqp { border: 1px solid var(--border); border-radius: 8px; margin: 8px 0; padding: 6px 10px; }
+.ceid-eqp > summary { cursor: pointer; padding: 4px 0; }
+.ceid-eqp[open] > summary { margin-bottom: 6px; }

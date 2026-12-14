@@ -159,6 +159,8 @@
     Object.assign(S, buildRuns(S.ev)); // 要在 buildGroups 之前：失敗分支的劇本會被標成「失敗回報」
     supplementSteps();
     S.jobs = buildJobs();
+    S.arrivals = buildArrivals();
+    S.ceidTbl = buildCeidTable();
     S.ports = buildPorts();
     markModes();
     S.gb = buildGB();
@@ -2339,8 +2341,8 @@
   /* 盒子的實際動作（到站、移走、可上貨、可下貨、夾住、鬆開、讀到盒號）：
      CMD 只記「搬運指令有沒有產生」，盒子真的到了／被取走要看機台事件。各機台 CEID 編號不同（E0194458 到站是 8、E0194456 是 13020101），
      但 Trace 會寫出 CEID 對應的邏輯元件名稱（LG_MATERIAL_ARRIVED_…），依名稱分類；沒有 Trace 的時段用 SML 的 S6F11（CEID 對照 Trace 學到的名稱，或已知的 87501／87532／87561）。 */
-  const CARRIER_KIND = [[/MATERIAL_?ARRIVED|CARRIER_?ARRIVED/i, 'arrive'], [/MATERIAL_?REMOVED|CARRIER_?REMOVED/i, 'remove'], [/READY_?TO_?UNLOAD/i, 'readyUnload'],
-    [/READY_?TO_?LOAD/i, 'readyLoad'], [/UNCLAMP/i, 'unclamp'], [/CLAMP/i, 'clamp'], [/RFID/i, 'rfid']];
+  const CARRIER_KIND = [[/MATERIAL_?ARRIVED|CARRIER_?ARRIVED/i, 'arrive'], [/MATERIAL_?REMOVED|CARRIER_?REMOVED/i, 'remove'], [/REA?DY?_?TO_?UNLOAD/i, 'readyUnload'],
+    [/REA?DY?_?TO_?LOAD/i, 'readyLoad'], [/UNCLAMP/i, 'unclamp'], [/CLAMP/i, 'clamp'], [/RFID/i, 'rfid']];
   const CARRIER_TXT = { arrive: '盒子到站', remove: '盒子移走', readyLoad: '可以上貨', readyUnload: '可以下貨', clamp: '夾住', unclamp: '鬆開', rfid: '讀盒號' };
   const carrierKind = logic => (CARRIER_KIND.find(([re]) => re.test(logic)) || [])[1] || null;
   function traceMachines() {
@@ -2450,6 +2452,111 @@
     return jobs;
   }
 
+  /* 盒子到站：每一次 MATERIAL_ARRIVED（Trace／SML），沒有的話用 CMD 的 EAP_FOUP_INSTALL_EQP_CHECK（到站當下報）、
+     再沒有就用 EAP_FOUP_INSTALL_EQP（讀到盒號、查完批號才報，比實際放上晚幾秒）。
+     有對到搬入指令的，把到站時間補進那筆指令；對不到的（RTD 手動派貨、人工放上）另外列一列 */
+  function buildArrivals() {
+    const evMach = e => { if (e.eqp) return e.eqp; const m = S.mach && S.mach.get(e.file); return m && !m.startsWith('dir:') ? m : ''; };
+    const cmdLike = S.ev.filter(e => e.src === 'CMD').concat(S.cmdTrace || []).sort((a, b) => a.ts - b.ts);
+    const evName = e => String((e.data || {}).EVENT || '');
+    const list = [];
+    const sameM = (a, b) => !a || !b || a === b;
+    for (const c of S.carrier || []) if (c.kind === 'arrive') list.push({ ts: c.ts, ev: c.ev, src: c.src, eqp: c.eqp, port: c.port, foup: c.foup, ceid: c.ceid, logic: c.logic, how: 'arrive' });
+    for (const e of cmdLike) {
+      const n = evName(e);
+      if (n !== 'EAP_FOUP_INSTALL_EQP_CHECK' && n !== 'EAP_FOUP_INSTALL_EQP') continue;
+      if (e.cat === 'fail') continue;
+      const eqp = evMach(e), port = e.port ? 'P0' + String(e.port).replace(/^P?0?/, '') : '';
+      // 同一次到站已經有紀錄（機台事件或 CHECK）就不再算：CHECK 在到站 1 秒內，INSTALL 在到站後 1 分鐘內
+      const win = n === 'EAP_FOUP_INSTALL_EQP_CHECK' ? 3000 : 90 * 1000;
+      if (list.some(a => sameM(a.eqp, eqp) && (!a.port || !port || a.port === port) && e.ts - a.ts <= win && a.ts - e.ts <= 3000)) continue;
+      list.push({ ts: e.ts, ev: e, src: e.synth ? 'Trace' : 'CMD', eqp, port, foup: n === 'EAP_FOUP_INSTALL_EQP' ? (e.cassette || '') : '', how: n === 'EAP_FOUP_INSTALL_EQP' ? 'install' : 'check' });
+    }
+    list.sort((a, b) => a.ts - b.ts);
+    // 同一次到站可能同時有 Trace 和 SML（不同 CEID，相差 1 秒左右）：5 秒內合併，留最早那筆、補上盒號
+    const merged = [];
+    for (const a of list) {
+      const p = merged.find(x => a.ts - x.ts < 5000 && sameM(x.eqp, a.eqp) && (!x.port || !a.port || x.port === a.port) && (!x.foup || !a.foup || x.foup === a.foup));
+      if (p) { if (!p.foup) p.foup = a.foup; if (!p.eqp) p.eqp = a.eqp; if (!p.port) p.port = a.port; continue; }
+      merged.push(a);
+    }
+    const used = new Set();
+    const out = [];
+    for (const a of merged) {
+      // 盒號：到站後 1 分鐘內同一台的 FOUP_INSTALL_EQP／GET_LOT_INFO
+      if (!a.foup) {
+        const f = cmdLike.find(e => e.cassette && e.ts >= a.ts - 2000 && e.ts - a.ts < MIN && sameM(evMach(e), a.eqp) &&
+          (e.tag === 'GET_LOT_INFO' || evName(e) === 'EAP_FOUP_INSTALL_EQP') && /^\w{6,}$/.test(e.cassette) && e.cassette !== 'NA');
+        if (f) { a.foup = f.cassette; if (!a.port && f.port) a.port = 'P0' + String(f.port).replace(/^P?0?/, ''); }
+      }
+      // 有些機台（E0194456）先報夾住才報到站：記下夾住時間，比較接近實際放上的時間
+      const cl = (S.carrier || []).filter(c => c.kind === 'clamp' && sameM(c.eqp, a.eqp) && c.ts <= a.ts && a.ts - c.ts < 5000).pop();
+      if (cl) a.clamp = cl;
+      // 對到搬入指令：同一台、30 分鐘內、還沒被別的到站用掉
+      const j = (S.jobs || []).filter(j => j.kind === 'in' && j.ok && !used.has(j) && sameM(j.eqp, a.eqp) && (!j.port || !a.port || j.port === a.port) &&
+        (!j.foup || !a.foup || j.foup === a.foup) && j.ts <= a.ts && a.ts - j.ts < 30 * MIN).pop();
+      if (j) {
+        used.add(j); j.arrive = a;
+        if (!j.done || j.done.ts > a.ts || !j.doneBy) { j.done = a.ev; j.doneBy = a; }
+        continue;
+      }
+      // 沒有搬入指令：找派工系統（RTD）在 10 分鐘內送來的 PRE_RUN_CHECK（同盒號，或同一台）
+      const prc = cmdLike.filter(e => e.tag === 'PRE_RUN_CHECK' && e.ts <= a.ts && a.ts - e.ts < 10 * MIN &&
+        (a.foup ? e.cassette === a.foup : sameM(evMach(e), a.eqp))).pop();
+      const prcOk = prc && cmdLike.find(e => e.tag === 'REPORT_MSG' && evName(e) === 'EAP_PRE_RUN_CHECK' && e.ts >= prc.ts && e.ts <= a.ts && (!e.cassette || !prc.cassette || e.cassette === prc.cassette));
+      a.kind = 'arrive'; a.prc = prc || null; a.prcOk = prcOk || null; a.lot = '';
+      if (a.foup) {
+        const cands = S.lots.filter(L => L.cassettes.has(a.foup) && (!a.eqp || !L.eqps.size || L.eqps.has(a.eqp)) && a.ts >= L.first - 30 * MIN && a.ts <= L.last + 2 * HOUR);
+        cands.sort((x, y) => Math.abs(x.first - a.ts) - Math.abs(y.first - a.ts));
+        if (cands.length) a.lot = cands[0].lot;
+      }
+      if (!a.lot && prc && prc.lot) a.lot = prc.lot;
+      out.push(a);
+    }
+    return out;
+  }
+
+  /* 各機台的 CEID 定義：Trace 收到 S6F11 時會寫「CEID:x 對應的邏輯元件:"LG_…"」，這就是 EAP 對這台機台的設定。
+     SML 只有 CEID 數字，用和 Trace 重疊最多的機台當作這個 SML 檔的機台 */
+  const CEID_CAT = [[/REA?DY?_?TO_?UNLOAD/i, '可以下貨'], [/REA?DY?_?TO_?LOAD/i, '可以上貨'], [/MATERIAL_?ARRIVED|CARRIER_?ARRIVED/i, '盒子到站'],
+    [/MATERIAL_?REMOVED|CARRIER_?REMOVED/i, '盒子移走'], [/UNCLAMP/i, '鬆開盒子'], [/CLAMP/i, '夾住盒子'], [/RFID/i, '讀盒號'],
+    [/JOB_?START/i, '作業開始'], [/JOB_?END/i, '作業結束'], [/WAFER_?COUNT/i, '片數'], [/Process_Complete/i, '單片完成'],
+    [/SPC|ReportData|Measure/i, '量測資料'], [/ALARM/i, '警報'], [/RECIPE|PPID/i, 'Recipe'], [/ONLINE|OFFLINE|REMOTE|LOCAL|CONTROL/i, '連線狀態'], [/PORT|ACCESS/i, 'Port 狀態']];
+  const ceidCat = logic => (CEID_CAT.find(([re]) => re.test(logic || '')) || [])[1] || '';
+  function buildCeidTable() {
+    const tm = traceMachines(), byEqp = new Map();
+    const slot = (eqp, id) => { let m = byEqp.get(eqp); if (!m) byEqp.set(eqp, m = new Map()); let x = m.get(id); if (!x) m.set(id, x = { ceid: id, logic: '', nTrace: 0, nSml: 0, first: null, last: null }); return x; };
+    for (const e of S.ev) {
+      if (e.src !== 'TRACE' || e.tagRaw !== 'PrimaryIn') continue;
+      const m = (e.text || '').match(/CEID:(\w+) 對應的邏輯元件:\s*"([^"]+)"/);
+      if (!m) continue;
+      const x = slot(tm.get(e.file) || '（機台不明）', m[1]);
+      x.logic = x.logic || m[2]; x.nTrace++;
+      if (!x.first || e.ts < x.first.ts) x.first = e; if (!x.last || e.ts > x.last.ts) x.last = e;
+    }
+    // SML 檔 → 機台
+    const smlIds = new Map();
+    for (const e of S.ev) if (e.src === 'SML' && e.ceid) { let s = smlIds.get(e.file); if (!s) smlIds.set(e.file, s = new Set()); s.add(String(e.ceid)); }
+    const smlMach = new Map();
+    for (const [f, ids] of smlIds) {
+      let best = '', bn = 1;
+      for (const [eqp, m] of byEqp) { const n = [...ids].filter(i => m.has(i)).length; if (n > bn) { bn = n; best = eqp; } }
+      smlMach.set(f, best);
+    }
+    for (const e of S.ev) {
+      if (e.src !== 'SML' || !e.ceid) continue;
+      const x = slot(smlMach.get(e.file) || 'SML（機台不明）', String(e.ceid));
+      x.nSml++;
+      if (!x.first || e.ts < x.first.ts) x.first = e; if (!x.last || e.ts > x.last.ts) x.last = e;
+    }
+    for (const m of byEqp.values()) for (const x of m.values()) {
+      const d = (DICT.ceid || {})[x.ceid] || {};
+      x.dict = d.name ? d : null;
+      x.cat = ceidCat(x.logic) || (x.logic ? '' : ceidCat(d.name || ''));
+    }
+    return { byEqp, smlMach };
+  }
+
   /* ================= 機台與 Port 狀態（SET_PORT_INFO） =================
      EAP 用 S1F3 問機台，再用 SetPortInfo 回報：連線狀態、每個 Port 的 IDLE/BUSY、存取模式 AUTO（天車）/ MANUAL（人工）
      沒有 Trace 的時段，用要貨失敗訊息裡的 Conn_Status / Port_Status / Access_Mode 補上 */
@@ -2544,7 +2651,7 @@
      上貨：有成功的搬入指令才算天車；Port 是 AUTO 但沒有成功的搬入指令（例如要貨都因 RTD Mode 不是 AUTO 失敗）→ 不確定；MANUAL → 人工
      下貨：有成功的搬出指令（TransferJobID）→ 天車；搬出指令失敗（例如 Access Mode 不是 AUTO）→ 人工；都沒有就看出站時的存取模式 */
   function markModes() {
-    for (const j of S.jobs) {
+    for (const j of S.jobs.concat(S.arrivals || [])) {
       const x = accessAt(j.eqp, j.port, j.ts);
       j.mode = x ? { kind: x.access } : null;
     }
@@ -2891,8 +2998,32 @@
       '<p class="muted small">EAP 收到機台事件時，是用這裡記錄的批號判斷 Port 上是哪一批；盒號或 Recipe 和 CMD 不一致時會標出來。</p></div>';
   }
 
+  // 到站是怎麼知道的
+  function arriveHow(a) {
+    if (a.how === 'arrive') return (a.logic || '到站') + (a.ceid ? '（CEID ' + a.ceid + '，' + (a.src === 'SML' ? 'SML' : 'Trace') + '）' : '');
+    if (a.how === 'check') return 'EAP_FOUP_INSTALL_EQP_CHECK（CMD，到站當下報）';
+    return 'EAP_FOUP_INSTALL_EQP（CMD，讀到盒號後才報，比實際放上晚幾秒）';
+  }
+  const clampNote = a => a && a.clamp ? '　這台先報夾住：<button class="linkbtn" data-act="ctx" data-id="' + a.clamp.ev.id + '">' + fmt(a.clamp.ts, false).slice(-8) + '</button>（早 ' + fmtDur(a.ts - a.clamp.ts) + '）' : '';
+  function arriveRow(a, withLot) {
+    const t0 = a.prcOk || a.prc;
+    const why = a.prc ? '派工系統（RTD）手動派貨，EAP 沒有搬運單' : '前 10 分鐘沒有搬入指令或派工檢查，可能是人工放上';
+    return '<tr class="arrive-row"><td class="nowrap">⇣ 到站</td><td class="mono">' + esc(a.eqp || '—') + '</td><td>' + esc(a.port || '—') + '</td>' +
+      '<td class="nowrap">' + (a.mode ? esc(a.mode.kind) : '<span class="muted">—</span>') + '</td>' +
+      '<td class="time">' + (a.prc ? '<button class="linkbtn" data-act="ctx" data-id="' + a.prc.id + '">' + fmt(a.prc.ts, false).slice(-8) + '</button> <span class="muted">PRE_RUN_CHECK</span>' : '<span class="muted">—</span>') + '</td>' +
+      '<td class="time"><span class="muted">沒有搬入指令</span></td>' +
+      '<td class="mono">' + (a.foup ? '<button class="linkbtn mono" data-act="lottl" data-lot="' + esc(a.foup) + '">' + esc(a.foup) + '</button>' : '—') + '</td>' +
+      (withLot ? '<td class="mono">' + (a.lot ? '<button class="linkbtn mono" data-act="openlot" data-lot="' + esc(a.lot) + '">' + esc(a.lot) + '</button>' : '—') + '</td>' : '') +
+      '<td class="mono small muted">—</td>' +
+      '<td class="nowrap">' + flowBadge(a.prc ? 'ok' : 'pending', '已到達') + ' <button class="linkbtn" data-act="ctx" data-id="' + a.ev.id + '">' + (withLot ? fmt(a.ts, false) : fmt(a.ts, false).slice(-8)) + '</button>' +
+      (t0 ? ' <span class="muted">派工檢查後 ' + fmtDur(a.ts - t0.ts) + '</span>' : '') +
+      '<div class="muted small wrapmsg">' + esc(arriveHow(a)) + clampNote(a) + '</div><div class="muted small wrapmsg">' + why + '</div></td>' +
+      '<td><span class="muted">' + esc(a.src) + '</span></td></tr>';
+  }
+
   function jobRows(list, withLot) {
     return list.map(j => {
+      if (j.kind === 'arrive') return arriveRow(j, withLot);
       const st = j.ok ? (j.done ? 'ok' : 'pending') : 'missing';
       const stText = j.ok ? (j.done ? (j.kind === 'in' ? '已到達' : '已移走') : '後續沒有紀錄') : '產生失敗';
       return '<tr><td class="nowrap">' + (j.kind === 'in' ? '⇣ 搬入' : '⇡ 搬出') + '</td><td class="mono">' + esc(j.eqp) + '</td><td>' + esc(j.port || '—') + '</td>' +
@@ -2903,6 +3034,7 @@
         (withLot ? '<td class="mono">' + (j.lot ? '<button class="linkbtn mono" data-act="openlot" data-lot="' + esc(j.lot) + '">' + esc(j.lot) + '</button>' : '—') + '</td>' : '') +
         '<td class="mono small">' + esc(j.id || '—') + '</td>' +
         '<td class="nowrap">' + flowBadge(st, stText) + (j.done ? ' <button class="linkbtn" data-act="ctx" data-id="' + j.done.id + '">' + fmt(j.done.ts, false).slice(-8) + '</button> <span class="muted">' + fmtDur(j.done.ts - j.ts) + '</span>' : '') +
+        (j.arrive ? '<div class="muted small wrapmsg">' + esc(arriveHow(j.arrive)) + clampNote(j.arrive) + '</div>' : '') +
         (j.msg ? '<div class="muted small wrapmsg" title="' + esc(j.msg) + '">' + esc(j.msg.split('|')[0].replace(/^EQP:\w+,?\s*/, '').replace(/,\s*Conn_Status:.*$/, '').trim().slice(0, 80)) + '</div>' : '') + '</td>' +
         '<td>' + (j.src === 'TRACE' ? '<button class="linkbtn" data-act="runopen" data-run="' + j.run.id + '">劇本</button>' : '<span class="muted">CMD</span>') + '</td></tr>';
     }).join('');
@@ -2911,21 +3043,24 @@
     '<th>TransferJobID</th><th>結果（到達／移走時間、花多久）</th><th>來源</th></tr></thead>';
 
   function viewTransfer() {
-    const jobs = S.jobs || [];
+    const jobs = S.jobs || [], arr = S.arrivals || [];
     const n = k => jobs.filter(k).length;
     const tiles = [['搬入指令', n(j => j.kind === 'in')], ['搬出指令', n(j => j.kind === 'out')], ['產生失敗', n(j => !j.ok)],
+      ['到站（沒有搬入指令）', arr.length],
       ['平均搬入時間', (() => { const d = jobs.filter(j => j.kind === 'in' && j.done).map(j => j.done.ts - j.ts); return d.length ? fmtDur(Math.round(d.reduce((a, b) => a + b, 0) / d.length)) : '—'; })()]]
       .map(([k, v]) => '<div class="tile static"><div class="k">' + k + '</div><div class="v">' + (typeof v === 'number' ? num(v) : v) + '</div></div>').join('');
     return machineTimeline() + '<div class="card"><h2>搬運指令</h2><p class="desc">EAP 向派工系統（RTD）要求搬入或搬出盒子的紀錄。' +
       '搬入：機台報「料已移走」（CEID 87501）後，DEMAND_PROD 呼叫 LoadPortDemandProd；搬出：機台報「可以卸盒」（CEID 87589）後，TAKE_OUT_FOUP 呼叫 LoadPortDemandTakeOutFOUP。' +
-      '成功會回傳 TransferJobID（盒號 + 產生時間）。有 Trace 的時段資料最完整；沒有 Trace 時改用 CMD 的回報，沒有觸發時間。</p>' +
+      '成功會回傳 TransferJobID（盒號 + 產生時間）。有 Trace 的時段資料最完整；沒有 Trace 時改用 CMD 的回報，沒有觸發時間。' +
+      '盒子到站的時間來自機台回報的 MATERIAL_ARRIVED（Trace／SML），沒有的話用 CMD 的 EAP_FOUP_INSTALL_EQP_CHECK／EAP_FOUP_INSTALL_EQP。' +
+      '沒有搬入指令的到站（RTD 手動派貨、人工放上）另外列成「⇣ 到站」。</p>' +
       '<div class="tiles">' + tiles + '</div>' +
-      (jobs.length ? '<div class="tbl-wrap"><table>' + JOB_HEAD(true) + '<tbody>' + jobRows(jobs, true) + '</tbody></table></div>' : '<div class="empty">沒有搬運指令紀錄</div>') + '</div>' +
-      viewPorts() + viewGB();
+      (jobs.length || arr.length ? '<div class="tbl-wrap"><table>' + JOB_HEAD(true) + '<tbody>' + jobRows(jobs.concat(arr).sort((a, b) => a.ts - b.ts), true) + '</tbody></table></div>' : '<div class="empty">沒有搬運指令紀錄</div>') + '</div>' +
+      viewCeidByEqp() + viewPorts() + viewGB();
   }
 
   function jobCard(L) {
-    const jobs = (S.jobs || []).filter(j => isLotAt(L, j.lot, j.ts));
+    const jobs = (S.jobs || []).concat(S.arrivals || []).filter(j => isLotAt(L, j.lot, j.ts)).sort((a, b) => a.ts - b.ts);
     if (!jobs.length) return '';
     return '<div class="flow"><div class="flow-head"><h3>搬運指令　<span class="muted">這個批號的盒子被要求搬入或搬出的紀錄</span></h3></div>' +
       '<div class="tbl-wrap"><table>' + JOB_HEAD(false) + '<tbody>' + jobRows(jobs, false) + '</tbody></table></div></div>';
@@ -2970,6 +3105,35 @@
     return '<div class="card"><h2>CEID 對照表</h2><p class="desc">機台事件代碼的意思。名稱先看字典檔 <span class="mono">data/dictionary.js</span>，沒有的話用 Trace 裡「CEID 對應的邏輯元件」自動產生。' +
       '要補充或修正，直接編輯字典檔後重新整理網頁。點次數可在時間軸列出這個 CEID 的所有事件。</p>' +
       '<div class="tbl-wrap"><table><thead><tr><th class="num">CEID</th><th>名稱</th><th>Trace 邏輯元件</th><th>說明</th><th>來源</th><th class="num">SML 次數</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
+  }
+
+  // 各機台的 CEID 定義（Trace 的「CEID 對應的邏輯元件」）
+  function viewCeidByEqp() {
+    const t = S.ceidTbl;
+    if (!t || !t.byEqp.size) return '';
+    const KEY = ['盒子到站', '盒子移走', '夾住盒子', '鬆開盒子', '讀盒號', '可以上貨', '可以下貨', '作業開始', '作業結束'];
+    const eqps = [...t.byEqp.keys()].sort();
+    const blocks = eqps.map(eqp => {
+      const m = t.byEqp.get(eqp);
+      const rows = [...m.values()].sort((a, b) => {
+        const ia = KEY.indexOf(a.cat), ib = KEY.indexOf(b.cat);
+        return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || (+a.ceid) - (+b.ceid);
+      });
+      const sum = KEY.slice(0, 2).map(k => { const x = rows.find(r => r.cat === k); return x ? k.replace('盒子', '') + ' ' + x.ceid : ''; }).filter(Boolean).join('、');
+      const smlFiles = [...t.smlMach].filter(([, e]) => e === eqp).map(([f]) => f);
+      const body = rows.map(x => '<tr><td class="mono num">' + esc(x.ceid) + '</td><td class="mono">' + esc(x.logic || '—') + '</td>' +
+        '<td class="nowrap">' + (x.cat ? esc(x.cat) : '<span class="muted">—</span>') + '</td>' +
+        '<td class="wrap small">' + (x.dict ? esc(x.dict.name) + (x.dict.note ? '：' + esc(x.dict.note) : '') : '') + '</td>' +
+        '<td class="num">' + (x.nTrace || '') + '</td><td class="num">' + (x.nSml ? '<button class="linkbtn" data-act="ceidtl" data-ceid="' + esc(x.ceid) + '">' + num(x.nSml) + '</button>' : '') + '</td>' +
+        '<td class="time nowrap">' + (x.first ? '<button class="linkbtn" data-act="ctx" data-id="' + x.first.id + '">' + fmt(x.first.ts, false) + '</button>' : '') + '</td></tr>').join('');
+      return '<details class="ceid-eqp"' + (eqps.length <= 3 ? ' open' : '') + '><summary><b class="mono">' + esc(eqp) + '</b>　' + rows.length + ' 個 CEID' +
+        (sum ? '　<span class="muted">' + esc(sum) + '</span>' : '') + (smlFiles.length ? '　<span class="muted small">SML：' + esc(smlFiles.join('、')) + '</span>' : '') + '</summary>' +
+        '<div class="tbl-wrap"><table><thead><tr><th class="num">CEID</th><th>EAP 設定的邏輯元件</th><th>分類（從名稱判斷）</th><th>字典檔</th>' +
+        '<th class="num">Trace 次數</th><th class="num">SML 次數</th><th>第一次出現</th></tr></thead><tbody>' + body + '</tbody></table></div></details>';
+    }).join('');
+    return '<div class="card"><h2>各機台的 CEID 定義</h2><p class="desc">每台機台的事件代碼（CEID）編號都不一樣（例如到站：E0194458 是 8、E0194456 是 13020101）。' +
+      '這裡整理 Trace 收到機台事件時寫的「CEID:x 對應的邏輯元件:"LG_…"」，也就是 EAP 對這台機台的設定；分類是從元件名稱判斷的。' +
+      '只會列出這段 log 裡發生過的事件，完整定義要看機台原廠的 GEM／SECS 手冊或 EAP 的設定。SML 只有 CEID 數字，用和 Trace 重疊最多的機台當作 SML 的機台。</p>' + blocks + '</div>';
   }
 
   /* ================= 事件處理 ================= */
