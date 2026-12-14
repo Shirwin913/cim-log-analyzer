@@ -19,6 +19,10 @@
   --c-fail: #f47230;
   --c-error: #6a4ce2;
   --cover: #9a9a9a;
+  /* 機台模式時間軸（已用色盲驗證工具檢查；橘色對白底對比不足，所以每段都寫文字） */
+  --m-auto: #257de0;
+  --m-manual: #e8892c;
+  --m-select: #8a5cd6;
   --mono: Consolas, "Cascadia Mono", "Courier New", monospace;
 }
 @media (prefers-color-scheme: dark) {
@@ -40,6 +44,9 @@
     --c-fail: #e76624;
     --c-error: #9887ef;
     --cover: #6f6f6f;
+    --m-auto: #338ced;
+    --m-manual: #d97a1f;
+    --m-select: #9c7ce8;
   }
 }
 
@@ -163,7 +170,37 @@ body.dragging #loaded { outline: 2px dashed var(--accent); outline-offset: 6px; 
 .flow-step.click { cursor: pointer; }
 .flow-step.click:hover { background: var(--hover); }
 .flow-step.st-ok { --st: var(--ink-2); }
-.flow-step.st-pending, .flow-step.st-before { border-style: dashed; border-top-style: solid; opacity: .7; }
+.flow-step.st-pending, .flow-step.st-before, .flow-step.st-na, .flow-step.st-notrace { border-style: dashed; border-top-style: solid; opacity: .7; }
+/* 機台模式時間軸：色塊用淡底＋上緣實色，文字維持一般字色 */
+.mt-keys { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 4px 0 12px; font-size: 12px; color: var(--ink-2); }
+.mt-key { display: inline-flex; align-items: center; gap: 6px; }
+.mt-key i { width: 14px; height: 10px; border-radius: 2px; background: color-mix(in srgb, var(--mc) 22%, var(--surface)); border-top: 3px solid var(--mc); }
+.mt-auto { --mc: var(--m-auto); }
+.mt-manual { --mc: var(--m-manual); }
+.mt-select { --mc: var(--m-select); }
+.mt-other { --mc: var(--cover); }
+.mt-card { margin: 14px 0 6px; }
+.mt-card h3 { margin: 0 0 6px; font-size: 14px; }
+.mt-body { position: relative; }
+.mt-grid { position: absolute; left: 112px; right: 0; top: 0; bottom: 18px; pointer-events: none; }
+.mt-grid i { position: absolute; top: 0; bottom: 0; border-left: 1px solid var(--grid); }
+.mt-lane { display: flex; align-items: center; min-height: 30px; }
+.mt-name { width: 112px; flex: none; font-size: 12px; padding-right: 8px; line-height: 1.2; }
+.mt-name small { display: block; color: var(--ink-2); font-size: 10.5px; }
+.mt-track { position: relative; flex: 1; height: 24px; }
+.mt-seg { position: absolute; top: 2px; height: 20px; padding: 0 4px; border: 0; border-top: 3px solid var(--mc); border-radius: 2px;
+  background: color-mix(in srgb, var(--mc) 22%, var(--surface)); box-shadow: inset -2px 0 0 var(--surface);
+  font-size: 11px; line-height: 17px; text-align: left; overflow: hidden; cursor: pointer; color: var(--ink); }
+.mt-seg span { white-space: nowrap; }
+.mt-seg:hover { background: color-mix(in srgb, var(--mc) 38%, var(--surface)); }
+.mt-lot { --mc: var(--ink-2); background: var(--surface-2); overflow: visible; box-shadow: none; z-index: 1; }
+.mt-lot span { position: relative; padding-left: 2px; }
+.mt-gap { position: absolute; top: 2px; height: 20px; border: 1px dashed var(--axis); border-radius: 2px; font-size: 10.5px; line-height: 18px;
+  color: var(--ink-2); padding: 0 4px; overflow: hidden; white-space: nowrap; }
+.mt-none { font-size: 11.5px; color: var(--ink-2); line-height: 24px; }
+.mt-axisrow { min-height: 18px; }
+.mt-axis { position: relative; flex: 1; height: 18px; font-size: 10.5px; color: var(--ink-2); }
+.mt-axis span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
 .flow-n { font-weight: 600; font-size: 13px; display: flex; gap: 6px; align-items: baseline; }
 .flow-n .idx { color: var(--ink-2); font-weight: 400; font-size: 11px; }
 .flow-k { color: var(--ink-2); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 2px 0 4px; }

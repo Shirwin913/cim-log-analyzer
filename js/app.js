@@ -178,16 +178,119 @@
 
   /* ================= 衍生資料 ================= */
 
-  function buildLots(ev) {
-    const m = new Map();
-    for (const e of ev) {
-      if (e.src !== 'CMD' || !e.lot) continue;
-      let L = m.get(e.lot);
-      if (!L) {
-        L = { lot: e.lot, events: [], cassettes: new Set(), ports: new Set(), eqps: new Set(), recipe: null, oper: null, qty: null,
-          mvin: null, mvout: null, jobStart: null, jobEnd: null, fails: 0, first: e.ts, last: e.ts };
-        m.set(e.lot, L);
+  /* 每個 CMD 檔是哪一台機台：檔案裡出現最多次的機台編號；都沒有的話用資料夾（同一個資料夾＝同一台） */
+  function cmdMachines(ev) {
+    const cnt = new Map();
+    for (const e of ev) if (e.src === 'CMD' && e.eqp) { let c = cnt.get(e.file); if (!c) cnt.set(e.file, c = {}); c[e.eqp] = (c[e.eqp] || 0) + 1; }
+    const out = new Map();
+    for (const f of S.files) {
+      if (f.info.type !== 'CMD') continue;
+      const c = cnt.get(f.info.name);
+      const best = c && Object.entries(c).sort((a, b) => b[1] - a[1])[0];
+      out.set(f.info.name, best ? best[0] : 'dir:' + String(f.info.path || f.info.name).replace(/[^/\\]*$/, ''));
+    }
+    // 沒有機台編號的檔：同資料夾裡有別的檔知道機台的話，用那台
+    const dirEqp = new Map();
+    for (const f of S.files) { const k = out.get(f.info.name); if (k && !k.startsWith('dir:')) dirEqp.set('dir:' + String(f.info.path || '').replace(/[^/\\]*$/, ''), k); }
+    for (const [n, k] of out) if (k.startsWith('dir:') && dirEqp.has(k)) out.set(n, dirEqp.get(k));
+    // Trace 檔（用 Trace 補的紀錄）：檔案裡出現最多次的機台編號
+    if (ev.some(e => e.synth === 'Trace')) for (const [f, k] of traceMachines()) if (!out.has(f)) out.set(f, k);
+    return out;
+  }
+
+  /* 同一批會依序到好幾台機台、好幾站作業（例如檢查 → 清洗 → 再檢查）。
+     依機台分開，同一台機台出站（MVOUT）之後再出現 PRE_RUN_CHECK／MVIN 就是下一站；
+     同一站沒出站又進站才是「重上」 */
+  function splitVisits(evs, mach) {
+    const byM = new Map();
+    for (const e of evs) { const k = mach.get(e.file) || e.file; let a = byM.get(k); if (!a) byM.set(k, a = []); a.push(e); }
+    const visits = [];
+    for (const [k, list] of byM) {
+      let cur = null;
+      for (const e of list) {
+        if (!cur || (cur.out && (e.tag === 'PRE_RUN_CHECK' || e.tag === 'MVIN'))) { cur = { mach: k, events: [], out: false }; visits.push(cur); }
+        cur.events.push(e);
+        if (e.tag === 'MVOUT') cur.out = true;
       }
+    }
+    return visits.sort((a, b) => a.events[0].ts - b.events[0].ts);
+  }
+
+  // 機台警報不帶批號：取同一台機台、從進站（沒有就用第一筆紀錄）到出站（沒有就用最後一筆紀錄）之間發生的警報。
+  // 警報沒帶機台的話，用它所在 CMD 檔的機台，不會把另一台的警報算進來
+  function lotAlarms(L, alarms) {
+    const lo = L.mvin != null ? L.mvin : L.first, hi = L.mvout != null ? L.mvout : L.last;
+    return alarms.filter(a => {
+      const q = a.eqp || (a.src === 'CMD' && S.mach ? S.mach.get(a.file) : '') || '';
+      return a.ts >= lo && a.ts <= hi && (!q || q.startsWith('dir:') || !L.eqps.size || L.eqps.has(q));
+    });
+  }
+
+  // 同一批號在某個時間點是在哪一站（沒有剛好落在範圍內的就取時間最近的一站）
+  function lotAt(lot, ts) {
+    const vs = S.lots.filter(L => L.lot === lot);
+    if (vs.length < 2 || ts == null) return vs[0] || null;
+    return vs.find(L => ts >= L.first - 10 * MIN && ts <= L.last + 10 * MIN) ||
+      vs.slice().sort((a, b) => Math.min(Math.abs(ts - a.first), Math.abs(ts - a.last)) - Math.min(Math.abs(ts - b.first), Math.abs(ts - b.last)))[0];
+  }
+
+  // 一筆紀錄（批號＋時間）是不是屬於這一站
+  const isLotAt = (L, lot, ts) => lot === L.lot && (!L.visits || L.visits.length < 2 || lotAt(lot, ts) === L);
+
+  /* 沒有 CMD（或 CMD 沒涵蓋的時段）用 Trace 補：EAP 每收到一筆 CMD 指令就建立同名劇本，
+     劇本開頭標「劇本被觸發時帶入」的 LI 變數就是 CMD 那筆 JSON 的內容。
+     轉成和 CMD 一樣的紀錄（synth = 'Trace'，點開看的是 Trace 原文）；CMD 已經有同一筆（同指令、3 秒內、批號／盒號相同）就不用 */
+  const TRACE_CMD_SKIP = new Set(['RTM_LIGHTTOWER', 'HEART_BEAT', 'DATA_TO_MQ_HB', 'SET_PORT_INFO', 'Initialize', 'ADC', 'ADC_UPLOAD']);
+  function traceCmdEvents(ev) {
+    const real = new Map();
+    for (const e of ev) if (e.src === 'CMD') { const k = e.tag + '|' + Math.floor(e.ts / 1000); let a = real.get(k); if (!a) real.set(k, a = []); a.push(e); }
+    const out = [];
+    for (const e of ev) {
+      if (e.src !== 'TRACE' || !e.text.includes('劇本被觸發時帶入')) continue;
+      const d = {};
+      for (const m of e.text.matchAll(/名稱: (\w+), 型態: \w+, 值: "([^"\n]*)"\s*\(劇本被觸發時帶入\)/g)) if (!(m[1] in d)) d[m[1]] = m[2];
+      if (!d.CMD || TRACE_CMD_SKIP.has(d.CMD)) continue;
+      let dup = false;
+      for (let s = -3; s <= 3 && !dup; s++) dup = (real.get(d.CMD + '|' + (Math.floor(e.ts / 1000) + s)) || []).some(c => Math.abs(c.ts - e.ts) < 3000 &&
+        (!d.LOT_ID || !c.lot || c.lot === d.LOT_ID) && (!d.CASSETTEID || !c.cassette || c.cassette === d.CASSETTEID));
+      if (dup) continue;
+      const x = P.parseCMD(e.text.slice(0, 23) + ' [INFO] [PROCESS] ' + JSON.stringify(d), e.file)[0];
+      if (!x) continue;
+      Object.assign(x, { id: e.id, ts: e.ts, line: e.line, synth: 'Trace', traceEv: e, text: e.text });
+      out.push(x);
+    }
+    return out;
+  }
+
+  function buildLots(ev) {
+    S.cmdTrace = traceCmdEvents(ev);
+    if (S.cmdTrace.length) ev = ev.concat(S.cmdTrace).sort((a, b) => a.ts - b.ts);
+    const raw = new Map();
+    for (const e of ev) { if (e.src !== 'CMD' || !e.lot) continue; let a = raw.get(e.lot); if (!a) raw.set(e.lot, a = []); a.push(e); }
+    const mach = S.mach = cmdMachines(ev);
+    // 每台機台出現過哪些步驟（用來判斷「這台本來就不做」）
+    S.machTags = new Map();
+    const nLots = new Map();
+    for (const e of ev) if (e.src === 'CMD') {
+      const k = mach.get(e.file); if (!k) continue;
+      let s = S.machTags.get(k); if (!s) S.machTags.set(k, s = new Set()); s.add(stepKey(e));
+      if (e.tag === 'MVIN' && e.lot) { let n = nLots.get(k); if (!n) nLots.set(k, n = new Set()); n.add(e.lot); }
+    }
+    // 只有一批可以參考的機台不判斷（缺的步驟可能就是這批的問題）
+    for (const k of [...S.machTags.keys()]) if (!nLots.has(k) || nLots.get(k).size < 2) S.machTags.delete(k);
+    const m = [];
+    for (const [lot, evs] of raw) {
+      const vs = splitVisits(evs, mach);
+      const group = [];
+      vs.forEach((v, i) => {
+        const L = { lot, vkey: vs.length > 1 ? lot + '#' + (i + 1) : lot, visitIdx: i, visits: group, mach: v.mach.startsWith('dir:') ? '' : v.mach,
+          events: [], cassettes: new Set(), ports: new Set(), eqps: new Set(), recipe: null, oper: null, qty: null,
+          mvin: null, mvout: null, jobStart: null, jobEnd: null, fails: 0, first: v.events[0].ts, last: v.events[0].ts, _evs: v.events };
+        if (L.mach) L.eqps.add(L.mach);
+        group.push(L); m.push(L);
+      });
+    }
+    for (const L of m) for (const e of L._evs) {
       L.events.push(e);
       L.last = e.ts;
       if (e.cassette) L.cassettes.add(e.cassette);
@@ -203,7 +306,12 @@
       if (e.tag === 'JOB_STATUS' && d.JOB_STATUS === 'JOB_END') L.jobEnd = e.ts;
       if (e.cat === 'fail') L.fails++;
     }
-    const out = [...m.values()];
+    m.forEach(L => {
+      delete L._evs;
+      const sy = L.events.filter(e => e.synth);
+      if (sy.length) { L.supplemented = ['Trace']; L.fromTrace = sy.length === L.events.length; }
+    });
+    const out = m;
     const alarms = lotAlarmPool(ev);
     for (const L of out) {
       // 重複上機：以成功那次（有作業開始的最後一次，沒有就用最後一次）為準計時
@@ -218,8 +326,7 @@
       L.dur = L.mvin != null && L.mvout != null ? L.mvout - L.mvin : null;
       L.flow = checkFlow(L);
       // 機台警報不帶批號：取同一台機台、從進站（沒有就用第一筆紀錄）到出站（沒有就用最後一筆紀錄）之間發生的警報
-      const lo = L.mvin != null ? L.mvin : L.first, hi = L.mvout != null ? L.mvout : L.last;
-      L.alarms = alarms.filter(a => a.ts >= lo && a.ts <= hi && (!a.eqp || !L.eqps.size || L.eqps.has(a.eqp)));
+      L.alarms = lotAlarms(L, alarms);
       L.alarmGroups = groupAlarms(L.alarms);
     }
     return out.sort((a, b) => a.first - b.first);
@@ -265,7 +372,7 @@
       L.loose = [];
       for (const f of new Set(L.events.map(e => e.file))) { if (!byFile.has(f)) byFile.set(f, []); byFile.get(f).push(L); }
     }
-    for (const e of S.ev) {
+    for (const e of S.ev.concat(S.cmdTrace || [])) {
       if (e.src !== 'CMD' || e.lot || LOOSE_SKIP.has(e.tag)) continue;
       const d = e.data || {};
       if (e.tag === 'FUNCTION_EXECUTION' && d.FUNCTION_TYPE === 'UNLOAD_AHMS_MODEL') continue;
@@ -301,6 +408,8 @@
         const miss = [...all].filter(m => !got.has(m)).map(m => m + ' 沒有回覆');
         a.detail = bad.concat(miss).join('；');
       });
+      // 盒號相同的不帶批號紀錄（退盒等）也算進流程檢查
+      if (L.loose.some(x => x.how === '盒號相同')) L.flow = checkFlow(L);
     }
   }
 
@@ -319,7 +428,7 @@
     const touched = new Set();
     const has = (L, k, ts) => L.events.concat((L.loose || []).map(x => x.e)).some(e => stepKey(e) === k && Math.abs(e.ts - ts) <= 30000);
     const add = (L, x) => { if (has(L, stepKey(x), x.ts)) return; L.events.push(x); touched.add(L); };
-    const lotOf = (lot, box, ts) => S.lots.find(L => L.lot === lot) ||
+    const lotOf = (lot, box, ts) => (lot && lotAt(lot, ts)) ||
       (box ? S.lots.filter(L => L.cassettes.has(box) && L.first <= ts && ts - L.last < 3 * 3600000).pop() : null);
     for (const r of S.runs || []) {
       if (!SUPP_RUN[r.name]) continue;
@@ -336,7 +445,7 @@
       const k = e.src === 'SML' && e.tag === 'S6F11' && SUPP_CEID[String(e.ceid)];
       if (!k) continue;
       const m = e.text.match(/'CJ-([^']+)'/);
-      const L = m && S.lots.find(x => x.lot === m[1]);
+      const L = m && lotAt(m[1], e.ts);
       if (!L || L.jobStart == null || e.ts < L.jobStart) continue;
       add(L, { id: e.id, ts: e.ts, src: 'SML', synth: 'SML', file: e.file, tag: k === 'JOB_END' ? 'JOB_STATUS' : k, cat: null, lot: L.lot,
         cassette: '', port: '', eqp: '', title: '（CMD 沒有這筆，來自 SML CEID ' + e.ceid + '）', text: '', data: k === 'JOB_END' ? { JOB_STATUS: 'JOB_END' } : {} });
@@ -355,8 +464,7 @@
       L.status = L.mvout ? '已出站' : L.jobEnd ? '作業結束' : L.jobStart ? '作業中' : L.mvin ? '已進站' : '未進站';
       L.dur = L.mvin != null && L.mvout != null ? L.mvout - L.mvin : null;
       L.flow = checkFlow(L);
-      const lo = L.mvin != null ? L.mvin : L.first, hi = L.mvout != null ? L.mvout : L.last;
-      L.alarms = alarms.filter(a => a.ts >= lo && a.ts <= hi && (!a.eqp || !L.eqps.size || L.eqps.has(a.eqp)));
+      L.alarms = lotAlarms(L, alarms);
       L.alarmGroups = groupAlarms(L.alarms);
     }
   }
@@ -542,6 +650,7 @@
     // CMD（含歸進來的不帶批號紀錄）
     const cmdEvs = L.events.filter(e => e.src === 'CMD' && inW(e.ts)).concat((L.loose || []).map(x => x.e).filter(e => inW(e.ts))).sort((a, b) => a.ts - b.ts);
     for (const e of cmdEvs) {
+      if (CMP_RUN_SKIP.has(e.tag) || /HEART_?BEAT|^ADC$/.test(e.tag)) continue;  // 定時回報不比
       const d = e.data || {};
       const key = e.tag === 'JOB_STATUS' ? 'JOB_STATUS ' + (d.JOB_STATUS || '') : e.tag === 'REPORT_MSG' ? 'REPORT_MSG ' + (d.EVENT || '') :
         e.tag === 'FUNCTION_EXECUTION' ? 'FUNCTION_EXECUTION ' + (d.FUNCTION_TYPE || '') + (d.SEND_MQ_LOCATION ? ' ' + d.SEND_MQ_LOCATION : '') :
@@ -689,6 +798,9 @@
         } else if (r.a) {
           r.d = !cmpCovered(s, L, r.est) ? 'nocov' : open && r.tail ? 'notyet' : 'missing';
           r.why = r.d === 'nocov' ? '這批這段時間沒有 ' + CMP_SRC[s] + ' log，無法確認' : r.d === 'notyet' ? '這批還在作業或 log 已結束' : '';
+        } else if (s !== 'CMD' && !(s === 'TRACE' ? covered(a.W.base + r.b.off) : smlCovered(a.W.base + r.b.off))) {
+          // 參考批那段時間沒有這種 log：沒得比，不算多出來
+          r.d = 'nocov'; r.why = '參考批這段時間沒有 ' + CMP_SRC[s] + ' log，無法確認';
         } else {
           r.d = 'extra';
           // 成功批沒有對應的那一筆（例如片數比較多，多出來的 CEID 10、2），內容拿成功批同一種事件的最後一筆來比
@@ -746,21 +858,22 @@
   function cmpCandidates(L) {
     const eq = [...L.eqps];
     const tcov = covered(L.mvin != null ? L.mvin : L.first);
-    return S.lots.filter(R => R !== L && R.status === '已出站' && R.flow.vst === 'ok' && (!eq.length || eq.some(x => R.eqps.has(x))) && R.flow.mode === L.flow.mode)
-      .map(R => ({ R, score: (R.recipe === L.recipe ? 0 : 1e13) + (covered(R.mvin != null ? R.mvin : R.first) === tcov ? 0 : 1e12) + Math.abs((R.mvin || R.first) - (L.mvin || L.first)) }))
+    // 同一台機台可能做好幾站（例如檢查機做 6365 和 6467），同一站（LOT_OPER）的優先
+    return S.lots.filter(R => R.lot !== L.lot && R.status === '已出站' && R.flow.vst === 'ok' && (!eq.length || eq.some(x => R.eqps.has(x))) && R.flow.mode === L.flow.mode)
+      .map(R => ({ R, score: (R.oper && R.oper === L.oper ? 0 : 1e14) + (R.recipe === L.recipe ? 0 : 1e13) + (covered(R.mvin != null ? R.mvin : R.first) === tcov ? 0 : 1e12) + Math.abs((R.mvin || R.first) - (L.mvin || L.first)) }))
       .sort((x, y) => x.score - y.score).map(x => x.R);
   }
 
   function compareCard(L) {
-    const C = S.lotView.cmp && S.lotView.cmp.lot === L.lot ? S.lotView.cmp : (S.lotView.cmp = { lot: L.lot, ref: null, att: null, all: false });
+    const C = S.lotView.cmp && S.lotView.cmp.lot === L.vkey ? S.lotView.cmp : (S.lotView.cmp = { lot: L.vkey, ref: null, att: null, all: false });
     const cands = cmpCandidates(L);
-    const R = cands.find(x => x.lot === C.ref) || cands[0];
+    const R = cands.find(x => x.vkey === C.ref) || cands[0];
     const A = L.attempts || [];
     const att = C.att != null && C.att < A.length ? C.att : Math.max(0, A.findIndex((a, i) => a.st === 'missing' && i !== L.mainAttempt) >= 0 ? A.findIndex((a, i) => a.st === 'missing' && i !== L.mainAttempt) : (L.mainAttempt || 0));
     const head = '<div class="flow-head"><h3>和成功批比對　<span class="muted">CMD、SML（CEID）、Trace 劇本逐步對齊</span></h3></div>';
     if (!R) return '<div class="flow">' + head + '<p class="desc">找不到可以比對的成功批（同機台、同流程、已出站且流程完整）。</p></div>';
     const res = compareLots(L, att, R, R.mainAttempt || 0);
-    const sel = '<label class="small">參考批 <select id="cmpRef">' + cands.slice(0, 30).map(x => '<option value="' + esc(x.lot) + '"' + (x === R ? ' selected' : '') + '>' + esc(x.lot) + '　' + fmt(x.mvin || x.first, false) + (x.recipe === L.recipe ? '' : '（Recipe 不同）') + '</option>').join('') + '</select></label>' +
+    const sel = '<label class="small">參考批 <select id="cmpRef">' + cands.slice(0, 30).map(x => '<option value="' + esc(x.vkey) + '"' + (x === R ? ' selected' : '') + '>' + esc(x.lot) + (x.oper ? ' 站 ' + esc(x.oper) : '') + '　' + fmt(x.mvin || x.first, false) + (x.oper && L.oper && x.oper !== L.oper ? '（不同站）' : '') + (x.recipe === L.recipe ? '' : '（Recipe 不同）') + '</option>').join('') + '</select></label>' +
       (A.length > 1 ? ' <label class="small">這批的 <select id="cmpAtt">' + A.map((a, i) => '<option value="' + i + '"' + (i === att ? ' selected' : '') + '>第 ' + a.n + ' 次上機（' + esc(a.label) + '）</option>').join('') + '</select></label>' : '') +
       ' <label class="small"><input type="checkbox" id="cmpAll"' + (C.all ? ' checked' : '') + '> 也列出相同的步驟</label>';
     const D = { same: ['', '相同'], value: ['missing', '結果不同'], path: ['missing', '劇本路徑不同'], missing: ['missing', '缺少'], extra: ['order', '多出來'], count: ['order', '次數不同'], time: ['order', '花比較久'], content: ['missing', '內容不同'], nocov: ['before', '沒有 log'], notyet: ['pending', '還沒到'] };
@@ -835,6 +948,27 @@
       x.items.push(a);
     }
     return [...g.values()].sort((a, b) => b.items.length - a.items.length || a.items[0].ts - b.items[0].ts);
+  }
+
+  // 批號頁上方：上貨、下貨期間的機台警報（E84 會特別說明）
+  function xferAlarmHtml(L) {
+    const X = L.xfer || {};
+    const part = (name, w, ref, refName) => {
+      if (!w || !w.alarms.length) return '';
+      const items = w.alarms.map(a => '<button class="linkbtn mono" data-act="ctx" data-id="' + a.id + '">' + fmt(a.ts, false).slice(-8) + '</button> ' +
+        esc(a.altx || a.title) + (ref != null ? ' <span class="muted">（' + refName + (a.ts >= ref ? '後 ' : '前 ') + fmtDur(Math.abs(a.ts - ref)) + '）</span>' : '')).join('；');
+      return '<li><b>' + name + '</b>：' + items + '</li>';
+    };
+    const ld = X.load, ul = X.unload;
+    const html = part('上貨', ld, L.mvin, '進站') + part('下貨', ul, ul && ul.job ? ul.job.ts : ul && ul.lo, ul && ul.job ? '搬出指令' : '出站');
+    if (!html) return '';
+    const all = (ld ? ld.alarms : []).concat(ul ? ul.alarms : []);
+    const e84 = all.some(a => /E84/i.test(a.altx || a.title || ''));
+    return '<div class="desc" style="margin-top:2px"><span class="badge"><i class="dot" style="background:' + CATS.alarm.color + '"></i>上下貨期間的機台警報 ' + all.length + ' 次</span>' +
+      '<ul style="margin:4px 0 0;padding-left:20px">' + html + '</ul>' +
+      '<span class="muted small">範圍：上貨是' + (ld ? ld.from : '—') + '到進站；下貨是出站到' + (ul ? ul.to : '—') + '（不超過同機台下一批）。' +
+      (e84 ? 'E84 是天車和 Load Port 之間的交握訊號，這段時間出現 E84 警報，代表天車放貨或取貨的交握沒有正常完成，原因要看機台和天車系統的紀錄。' : '') +
+      '這些警報在進站～出站之外，所以不會列在下面的「作業期間的機台警報」。</span></div>';
   }
 
   function alarmCard(L) {
@@ -1048,19 +1182,27 @@
     order: { icon: '↕', label: '順序不對', color: 'var(--c-error)' },
     pending: { icon: '…', label: '還沒到' },
     before: { icon: '–', label: 'log 未涵蓋' },
+    na: { icon: '–', label: '這台不做' },
+    notrace: { icon: '–', label: '只有 CMD 有記' },
     auto: { icon: '⇅', label: '天車' },
     manual: { icon: '✋', label: '人工' },
   };
 
+  const CMD_ONLY_STEP = new Set(['PRE_RUN_CHECK_RESULT']);
   function stepKey(e) {
     if (e.tag === 'JOB_STATUS') { const s = e.data && e.data.JOB_STATUS; return s === 'JOB_START' || s === 'JOB_END' ? s : null; }
     return e.tag;
   }
 
   function checkFlow(L) {
-    const evs = L.events.map(e => ({ e, k: stepKey(e) }));
-    // log 開始前就上機的批號看不到 PRE_RUN_CHECK，所以退盒、機台常數比對也算自動派工的特徵
-    const mode = evs.some(x => x.k === 'PRE_RUN_CHECK' || x.k === 'TAKE_OUT_FOUP' || x.k === 'ECS_COMPARE') ? 'auto' : 'manual';
+    // 不帶批號、但盒號相同而且不會是別批的紀錄（例如退盒 TAKE_OUT_FOUP 只帶盒號）也算這批的步驟
+    const loose = (L.loose || []).filter(x => x.how === '盒號相同' && !x.amb).map(x => x.e);
+    const evs = L.events.concat(loose).sort((a, b) => a.ts - b.ts).map(e => ({ e, k: stepKey(e) }));
+    // log 開始前就上機的批號看不到 PRE_RUN_CHECK，所以退盒、機台常數比對也算自動派工的特徵（只看帶批號的紀錄判斷流程類型）
+    // 看不到開頭（log 開始前就進站）時，盒號相同的退盒也算自動派工的特徵
+    const noStart = !L.events.some(e => e.tag === 'MVIN' || e.tag === 'PRE_RUN_CHECK');
+    const mode = L.events.some(e => { const k = stepKey(e); return k === 'PRE_RUN_CHECK' || k === 'TAKE_OUT_FOUP' || k === 'ECS_COMPARE'; }) ||
+      (noStart && loose.some(e => stepKey(e) === 'TAKE_OUT_FOUP')) ? 'auto' : 'manual';
     const tpl = FLOWS[mode].steps;
     const firstJob = evs.findIndex(x => x.k === 'JOB_START');
     let cur = 0;
@@ -1083,8 +1225,13 @@
     const firstOk = steps.findIndex(s => s.st === 'ok' || s.st === 'fail');
     let lastOk = -1;
     steps.forEach((s, i) => { if (s.st === 'ok' || s.st === 'fail') lastOk = i; });
+    // 這台機台的 CMD 裡完全沒出現過的步驟（例如 E0194458 不做 ECS_COMPARE）：這台本來就不做，不算缺少
+    const machTags = L.mach && S.machTags ? S.machTags.get(L.mach) : null;
     steps.forEach((s, i) => {
       if (s.st !== 'unk') return;
+      if (machTags && !machTags.has(s.k)) { s.st = 'na'; return; }
+      // EAP 回給派工系統的檢查結果（CMD 的 REPLY）不是劇本，Trace 不會記；派工檢查是從 Trace 補的就看不到
+      if (CMD_ONLY_STEP.has(s.k) && L.events.some(e => e.synth === 'Trace' && e.tag === 'PRE_RUN_CHECK')) { s.st = 'notrace'; return; }
       s.st = i < firstOk ? 'before' : i < lastOk ? 'missing' : 'pending';
     });
     let prev = null;
@@ -1125,7 +1272,8 @@
     }).join('');
     const notes = [];
     if (F.retries) notes.push('進站 ' + (F.retries + 1) + ' 次（' + (F.runFail ? '有 ' + F.runFail + ' 筆 RUN_FAIL，' : '') + '中斷後重新上機），比對的是第 ' + ((L.mainAttempt || 0) + 1) + ' 次，詳見上面「上機紀錄」');
-    if (L.supplemented && L.supplemented.length) notes.push('CMD 沒有記到部分步驟（例如 CMD 檔比較早結束），已用 ' + L.supplemented.join('、') + ' 補上，步驟上標「來自 …」');
+    if (L.fromTrace) notes.push('沒有這段時間的 CMD log，這批的步驟是從 Trace 劇本開頭帶入的 CMD 內容整理的（和 CMD 記的是同一筆指令），步驟上標「來自 Trace」');
+    else if (L.supplemented && L.supplemented.length) notes.push('CMD 沒有記到部分步驟（例如 CMD 檔比較早結束），已用 ' + L.supplemented.join('、') + ' 補上，步驟上標「來自 …」');
     if (F.steps.some(s => s.st === 'before')) notes.push('這個批號在 log 開始前就已經在處理，前面的步驟看不到');
     if (F.steps.some(s => s.st === 'pending')) notes.push('後面的步驟還沒出現：可能還在作業，或 log 在這之前就結束了');
     return '<div class="flow"><div class="flow-head"><h3>流程檢查　<span class="muted">依「' + esc(F.label) + '」標準流程比對</span></h3>' + flowBadge(F.vst, F.verdict) + '</div>' +
@@ -1411,10 +1559,11 @@
   function attributeAnoms() {
     const map = new Map();
     const lots = S.lots.filter(L => L.lot !== 'DUMMY').map(L => ({ L, re: wordRe(L.lot), boxes: [...L.cassettes], lo: L.first - 2 * MIN, hi: L.last + 2 * MIN }));
-    const byName = new Map(lots.map(x => [x.L.lot, x]));
+    const byL = new Map(lots.map(x => [x.L, x]));
     for (const g of S.groups) for (const e of g.items) {
       let hit = null, how = '';
-      if (e.lot && byName.has(e.lot)) { hit = byName.get(e.lot); how = '紀錄帶批號'; }
+      const at = e.lot && lotAt(e.lot, e.ts);
+      if (at && byL.has(at)) { hit = byL.get(at); how = '紀錄帶批號'; }
       if (!hit) {
         const near = lots.filter(x => e.ts >= x.lo - 30 * MIN && e.ts <= x.hi + 30 * MIN);
         hit = near.find(x => x.re.test(e.text) || x.boxes.some(b => e.text.includes(b)));
@@ -1428,7 +1577,7 @@
           how = '同時段有多批，依 Port／時間推算';
         }
       }
-      if (hit) map.set(e.id, { lot: hit.L.lot, box: e.cassette && hit.boxes.includes(e.cassette) ? e.cassette : hit.boxes[0] || '', how });
+      if (hit) map.set(e.id, { lot: hit.L.lot, vkey: hit.L.vkey, box: e.cassette && hit.boxes.includes(e.cassette) ? e.cassette : hit.boxes[0] || '', how });
     }
     return map;
   }
@@ -1450,7 +1599,7 @@
       b.items.sort((x, y) => x.ts - y.ts);
       const none = b.key === '__none', open = S.anom.openLot === b.key;
       const cnt = {}; b.items.forEach(e => { cnt[e.cat] = (cnt[e.cat] || 0) + 1; });
-      const lotsTxt = [...b.lots], eqps = new Set(); lotsTxt.forEach(n => { const L = lotOf(n); if (L) L.eqps.forEach(x => eqps.add(x)); });
+      const lotsTxt = [...b.lots], eqps = new Set(); lotsTxt.forEach(n => S.lots.filter(L => L.lot === n).forEach(L => L.eqps.forEach(x => eqps.add(x))));
       if (!eqps.size) b.items.forEach(e => { if (e.eqp) eqps.add(e.eqp); });
       const name = none ? '<span class="muted">對不到批號（機台閒置、背景作業等）</span>' : '<b class="mono">' + esc(b.key) + '</b>';
       const other = none ? '' : esc(by === 'box' ? lotsTxt.join(', ') : [...b.boxes].join(', '));
@@ -1707,11 +1856,19 @@
 
   /* ================= 批次追蹤 ================= */
 
+  // 目前選的批號／站：sel 可以是站的 key（53BW9T#2），也可以只有批號（取最後一站）
+  function selLot() {
+    const s = S.lotView.sel;
+    if (!s) return null;
+    return S.lots.find(x => x.vkey === s) || S.lots.filter(x => x.lot === s).pop() || null;
+  }
+
   function viewLots() {
     const q = S.lotView.q.trim().toLowerCase();
     const lots = S.lots.filter(L => !q || [L.lot, ...L.cassettes, L.recipe || '', ...L.eqps].join(' ').toLowerCase().includes(q));
-    const rows = lots.map(L => '<tr class="click' + (S.lotView.sel === L.lot ? ' open' : '') + '" data-act="lotrow" data-lot="' + esc(L.lot) + '">' +
-      '<td class="mono nowrap"><b>' + esc(L.lot) + '</b>' + (L.attempts.length > 1 ? ' <span class="badge flow-missing" title="同一批上機 ' + L.attempts.length + ' 次">重上 ' + (L.attempts.length - 1) + ' 次</span>' : '') + '</td><td class="mono">' + esc([...L.cassettes].join(', ')) + '</td>' +
+    const cur = selLot();
+    const rows = lots.map(L => '<tr class="click' + (cur === L ? ' open' : '') + '" data-act="lotrow" data-lot="' + esc(L.vkey) + '">' +
+      '<td class="mono nowrap"><b>' + esc(L.lot) + '</b>' + (L.visits.length > 1 ? ' <span class="badge" title="這批在好幾台機台／好幾站作業，這是第 ' + (L.visitIdx + 1) + ' 站">第 ' + (L.visitIdx + 1) + '／' + L.visits.length + ' 站</span>' : '') + (L.attempts.length > 1 ? ' <span class="badge flow-missing" title="同一批上機 ' + L.attempts.length + ' 次">重上 ' + (L.attempts.length - 1) + ' 次</span>' : '') + '</td><td class="mono">' + esc([...L.cassettes].join(', ')) + '</td>' +
       '<td>' + esc([...L.ports].join(', ')) + '</td><td class="mono">' + esc([...L.eqps].join(', ') || '—') + '</td>' +
       '<td class="mono recipe">' + esc(L.recipe || '—') + '</td><td>' + esc(L.oper || '—') + '</td><td class="num">' + esc(L.qty || '—') + '</td>' +
       '<td class="time">' + (L.mvin ? fmt(L.mvin, false) : '—') + '</td><td class="time">' + (L.mvout ? fmt(L.mvout, false) : '—') + '</td>' +
@@ -1719,7 +1876,7 @@
       '<td class="nowrap">' + modeBadge(L.mode) + '</td><td class="nowrap">' + flowBadge(L.flow.vst, L.flow.verdict) + '</td>' +
       '<td class="num">' + (L.fails ? catBadge('fail').replace(CATS.fail.label, String(L.fails)) : '0') + '</td><td class="num">' + (L.alarms.length ? catBadge('alarm').replace(CATS.alarm.label, String(L.alarms.length)) : '0') + '</td><td class="num">' + L.events.length + '</td></tr>').join('');
     let detail = '';
-    const L = S.lots.find(x => x.lot === S.lotView.sel);
+    const L = cur;
     if (L) {
       let evs = L.events;
       if (S.lotView.withOthers) {
@@ -1732,10 +1889,15 @@
       }
       const steps = evs.map(e => '<tr class="click" data-act="ctx" data-id="' + e.id + '"><td class="time">' + fmt(e.ts) + '</td><td>' + srcTag(e.src) + '</td>' +
         '<td>' + catBadge(e.cat) + '</td><td class="mono">' + esc(e.tag) + '</td><td class="wrap">' + esc(e.title) + '</td></tr>').join('');
-      detail = '<div class="card"><div class="card-head"><div><h2>批號 ' + esc(L.lot) + ' 的處理過程</h2>' +
+      // 同一批跑好幾站：每一站一個按鈕切換
+      const stations = L.visits.length > 1 ? '<div class="filters" style="margin:6px 0">' + L.visits.map((V, i) =>
+        '<button class="chip' + (V === L ? ' on' : '') + '" data-act="openlot" data-lot="' + esc(V.vkey) + '">第 ' + (i + 1) + ' 站　' + esc([V.mach || [...V.eqps][0] || '', V.oper ? '站 ' + V.oper : ''].filter(Boolean).join(' ')) +
+        '　' + (V.mvin ? fmt(V.mvin, false) : fmt(V.first, false)) + '　' + esc(V.status) + (V.attempts.length > 1 ? '，重上 ' + (V.attempts.length - 1) + ' 次' : '') + '</button>').join('') +
+        '</div><p class="muted small" style="margin:0">這批在 ' + L.visits.length + ' 個站作業過（依機台和作業站分開），下面看的是第 ' + (L.visitIdx + 1) + ' 站。不同站各自算進出站、重上和流程。</p>' : '';
+      detail = '<div class="card"><div class="card-head"><div><h2>批號 ' + esc(L.lot) + ' 的處理過程' + (L.visits.length > 1 ? '　<span class="muted">第 ' + (L.visitIdx + 1) + ' 站' + (L.mach ? ' ' + esc(L.mach) : '') + (L.oper ? '，站 ' + esc(L.oper) : '') + '</span>' : '') + '</h2>' + stations +
         '<p class="desc">盒號 ' + esc([...L.cassettes].join(', ')) + '　Recipe ' + esc(L.recipe || '—') + '　' + esc(L.status) +
         (L.dur != null ? '　進站到出站 ' + fmtDur(L.dur) : '') + (L.attempts.length > 1 ? '（第 ' + (L.mainAttempt + 1) + ' 次上機，共 ' + L.attempts.length + ' 次）' : '') + '。點任一列可到時間軸看前後 30 秒。</p>' +
-        '<p class="desc">上下貨方式：' + modeBadge(L.mode) + (L.mode && L.mode.why ? ' <span class="muted">' + esc(L.mode.why) + '</span>' : '') + '</p></div>' +
+        '<p class="desc">上下貨方式：' + modeBadge(L.mode) + (L.mode && L.mode.why ? ' <span class="muted">' + esc(L.mode.why) + '</span>' : '') + '</p>' + xferAlarmHtml(L) + '</div>' +
         '<div class="filters" style="margin:0"><button class="btn small" data-act="lottl" data-lot="' + esc(L.lot) + '">在時間軸查看</button></div></div>' +
         attemptCard(L) + flowCard(L) + compareCard(L) + jobCard(L) + gbCard(L) + scanCard(L) + waferCard(L) + alarmCard(L) +
         '<div class="flow"><div class="flow-head"><h3>處理紀錄</h3><div class="seg">' +
@@ -1760,12 +1922,12 @@
         '<div class="detail-actions"><button class="btn small" data-act="lottl" data-lot="' + esc(B.box) + '">在時間軸查看這個盒號（含 SML / Trace）</button></div></div>').join('');
       if (hits) hits = '<div class="hits">' + hits + '</div>';
     }
-    return '<div class="card"><h2>批次追蹤（批號／盒號）</h2><p class="desc">從 CMD log 整理每個批號（LOT）的進站（MVIN）、作業開始/結束、出站（MVOUT）。輸入批號或盒號查詢；點一列可看完整處理過程。</p>' +
+    return '<div class="card"><h2>批次追蹤（批號／盒號）</h2><p class="desc">從 CMD log 整理每個批號（LOT）的進站（MVIN）、作業開始/結束、出站（MVOUT）；沒有 CMD 的時段改用 Trace 劇本帶入的同一筆指令。輸入批號或盒號查詢；點一列可看完整處理過程。</p>' +
       '<div class="filters"><input type="search" id="lotQ" placeholder="輸入批號或盒號（也可查 Recipe、機台）" value="' + esc(S.lotView.q) + '">' +
       '<span class="muted">' + lots.length + ' 個批號' + (q && S.boxes.size ? '，' + [...S.boxes.keys()].filter(b => b.toLowerCase().includes(q)).length + ' 個盒號' : '') + '</span></div>' + hits +
       (lots.length ? '<div class="tbl-wrap"><table><thead><tr><th>批號</th><th>盒號</th><th>Port</th><th>機台</th><th>Recipe</th><th>站別</th><th class="num">數量</th>' +
         '<th>進站</th><th>出站</th><th class="num">處理時間</th><th>狀態</th><th>上下貨</th><th>流程檢查</th><th class="num">失敗</th><th class="num">警報</th><th class="num">事件</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
-        : '<div class="empty">' + (q ? '沒有符合「' + esc(S.lotView.q) + '」的批號' : '沒有找到批號資料（需要 CMD log）') + '</div>') + '</div>' + detail;
+        : '<div class="empty">' + (q ? '沒有符合「' + esc(S.lotView.q) + '」的批號' : '沒有找到批號資料（需要 CMD 或 Trace log）') + '</div>') + '</div>' + detail;
   }
 
   /* ================= 時間軸 ================= */
@@ -2004,9 +2166,18 @@
   // 失敗分支：走到名稱含 Fail/Error/NG/Abort/Timeout 的元件（送 SECS 的元件如 S10F3_SendErrorMessage 不算），或有 ERROR
   // 需注意：服務回傳 False 但劇本照常走完，或有 WARN
   const BAD_COMP = c => /Fail|Error|_NG|NG_|Abort|TimeOut|Timeout/.test(c) && !/^S\d+F\d+_/.test(c);
+  /* 名稱有 Fail／Error 的元件不一定是失敗分支：例如 LG_GetTrackOutFail_Long_Msg 是 WebService 回傳 True 後「走成功路徑」去組回報訊息。
+     只有「走失敗路徑」進去的，或劇本裡有 WebService 回傳 False、或不知道怎麼進去的，才算走到失敗分支 */
+  function badComps(r) {
+    const viaOk = new Set(), viaFail = new Set();
+    for (const e of r.lines) for (const m of (e.text || '').matchAll(/走(成功|失敗)路徑\s*\(元件名稱:\s*"?([^")\s]+)"?\)/g)) (m[1] === '成功' ? viaOk : viaFail).add(m[2]);
+    const wsFalse = r.ws.some(w => /^false$/i.test(w.ret));
+    return r.path.filter(c => BAD_COMP(c) && (wsFalse || viaFail.has(c) || !viaOk.has(c)));
+  }
   function runStatus(r, fileEnd) {
     const why = [], note = [];
-    r.path.filter(BAD_COMP).forEach(c => why.push('走到 ' + c));
+    r.bad = badComps(r);
+    r.bad.forEach(c => why.push('走到 ' + c));
     if (r.err) why.push(r.err + ' 行 ERROR');
     const wsFalse = r.ws.filter(w => /^false$/i.test(w.ret)).map(w => w.comp);
     if (wsFalse.length) note.push([...new Set(wsFalse)].join('、') + ' 回傳 False');
@@ -2021,7 +2192,7 @@
   function markRunFail(r) {
     for (const e of r.lines) if (e._runFail) { e.cat = e._origCat; e.title = e._origTitle; e._runFail = false; }
     if (r.st.k !== 'fail') return;
-    const e = r.lines.find(x => x.component && BAD_COMP(x.component)) || r.lines.find(x => x.level === 'ERROR') ||
+    const e = r.lines.find(x => x.component && (r.bad || []).includes(x.component)) || r.lines.find(x => x.level === 'ERROR') ||
       (r.ws.find(w => /^false$/i.test(w.ret)) || {}).ev || r.lines[0];
     e._origCat = e.cat; e._origTitle = e.title; e._runFail = true; e._lc = undefined;
     e.cat = 'fail';
@@ -2112,7 +2283,7 @@
     // 判斷路徑
     if (r.path.length) {
       parts.push('<div class="run-row"><b>走過的元件</b><span class="path">' + r.path.map(c => {
-        const bad = BAD_COMP(c);
+        const bad = (r.bad || []).includes(c);
         return '<span class="pc' + (bad ? ' bad' : '') + '">' + (bad ? '✕ ' : '') + esc(c) + '</span>';
       }).join('<span class="muted"> → </span>') + '</span></div>');
     }
@@ -2165,8 +2336,55 @@
      來源：有 Trace 用劇本的服務呼叫（最完整）；沒有 Trace 的時段用 CMD 的 REPORT_MSG（EAP_DEMAND_PROD / EAP_TAKEOUT_FOUP）
      到達：之後第一次讀到這個盒號（CMD GET_LOT_INFO，或 SML CEID 87532/87561）；移走：SML CEID 87501 帶這個盒號 */
 
+  /* 盒子的實際動作（到站、移走、可上貨、可下貨、夾住、鬆開、讀到盒號）：
+     CMD 只記「搬運指令有沒有產生」，盒子真的到了／被取走要看機台事件。各機台 CEID 編號不同（E0194458 到站是 8、E0194456 是 13020101），
+     但 Trace 會寫出 CEID 對應的邏輯元件名稱（LG_MATERIAL_ARRIVED_…），依名稱分類；沒有 Trace 的時段用 SML 的 S6F11（CEID 對照 Trace 學到的名稱，或已知的 87501／87532／87561）。 */
+  const CARRIER_KIND = [[/MATERIAL_?ARRIVED|CARRIER_?ARRIVED/i, 'arrive'], [/MATERIAL_?REMOVED|CARRIER_?REMOVED/i, 'remove'], [/READY_?TO_?UNLOAD/i, 'readyUnload'],
+    [/READY_?TO_?LOAD/i, 'readyLoad'], [/UNCLAMP/i, 'unclamp'], [/CLAMP/i, 'clamp'], [/RFID/i, 'rfid']];
+  const CARRIER_TXT = { arrive: '盒子到站', remove: '盒子移走', readyLoad: '可以上貨', readyUnload: '可以下貨', clamp: '夾住', unclamp: '鬆開', rfid: '讀盒號' };
+  const carrierKind = logic => (CARRIER_KIND.find(([re]) => re.test(logic)) || [])[1] || null;
+  function traceMachines() {
+    const cnt = new Map();
+    for (const e of S.ev) if (e.src === 'TRACE') for (const m of (e.text || '').matchAll(/\bE\d{7}\b/g)) { let c = cnt.get(e.file); if (!c) cnt.set(e.file, c = {}); c[m[0]] = (c[m[0]] || 0) + 1; }
+    const out = new Map();
+    for (const [f, c] of cnt) out.set(f, Object.entries(c).sort((a, b) => b[1] - a[1])[0][0]);
+    return out;
+  }
+  function buildCarrierEvents() {
+    const out = [], tm = traceMachines();
+    const byFile = new Map();
+    for (const e of S.ev) if (e.src === 'TRACE') { let a = byFile.get(e.file); if (!a) byFile.set(e.file, a = []); a.push(e); }
+    for (const [file, list] of byFile) {
+      list.forEach((e, i) => {
+        if (e.tagRaw !== 'PrimaryIn') return;
+        const m = (e.text || '').match(/CEID:(\w+) 對應的邏輯元件:\s*"([^"]+)"/);
+        if (!m) return;
+        const kind = carrierKind(m[2]);
+        if (!kind) return;
+        // Port：後面幾行的 Check_Port 判斷值，或觸發的 SET_PORT_INFO 帶的 PORTID
+        let port = '';
+        for (let k = i + 1; k < Math.min(list.length, i + 12) && list[k].ts - e.ts < 1500; k++) {
+          const t = list[k].text || '';
+          const p = /元件名稱: "[^"]*Check_?Port"/i.test(t) ? t.match(/判斷 "(\d)" 等於 "\d" => 成立/) : t.match(/名稱: PORTID, 型態: A, 值: "(\d)"/);
+          if (p) { port = 'P0' + p[1]; break; }
+        }
+        out.push({ ts: e.ts, ev: e, kind, ceid: m[1], logic: m[2], eqp: tm.get(file) || '', port, foup: '', src: 'TRACE' });
+      });
+    }
+    // SML：Trace 沒涵蓋的時段
+    for (const e of S.ev) {
+      if (e.src !== 'SML' || e.tag !== 'S6F11') continue;
+      const logic = (S.ceidAuto && S.ceidAuto.get(String(e.ceid))) || ({ 87501: 'MATERIAL_REMOVED', 87532: 'MATERIAL_ARRIVED', 87561: 'MATERIAL_ARRIVED' })[e.ceid] || '';
+      const kind = carrierKind(logic);
+      if (!kind || out.some(x => x.ceid === String(e.ceid) && Math.abs(x.ts - e.ts) < 3000)) continue;
+      out.push({ ts: e.ts, ev: e, kind, ceid: String(e.ceid), logic, eqp: e.eqp || '', port: '', foup: ((e.text || '').match(/'(\w{8})'/) || [])[1] || '', src: 'SML' });
+    }
+    return out.sort((a, b) => a.ts - b.ts);
+  }
+
   function buildJobs() {
     const jobs = [];
+    S.carrier = buildCarrierEvents();
     const g = (t, re) => (t.match(re) || [])[1];
     for (const r of S.runs) {
       const w = r.ws.find(x => /^LoadPortDemand(Prod|TakeOutFOUP)$/.test(x.method));
@@ -2186,7 +2404,8 @@
       if (!m) continue;
       const kind = m[1] === 'DEMAND_PROD' ? 'in' : 'out', id = g(m[2], /TransferJobID_(\w+)/) || '';
       if (jobs.some(j => j.kind === kind && (id ? j.id === id : Math.abs(j.ts - e.ts) < 5000))) continue;
-      jobs.push({ kind, src: 'CMD', ts: e.ts, ev: e, eqp: g(m[2], /EQP:(\w+)/) || (e.eqp || ''), port: g(m[2], /Port:(\w+)/) || (e.port ? 'P0' + e.port : ''),
+      const fm = S.mach && S.mach.get(e.file);
+      jobs.push({ kind, src: 'CMD', ts: e.ts, ev: e, eqp: g(m[2], /EQP:(\w+)/) || (e.eqp || '') || (fm && !fm.startsWith('dir:') ? fm : ''), port: g(m[2], /Port:(\w+)/) || (e.port ? 'P0' + e.port : ''),
         foup: id ? id.slice(0, 8) : '', id, ok: e.cat !== 'fail' && !!id, msg: id ? '' : m[2], trig: null });
     }
     jobs.sort((a, b) => a.ts - b.ts);
@@ -2216,6 +2435,12 @@
       } else {
         const rm = s6.find(e => near(e) && e.ceid === '87501' && e.text.includes("'" + j.foup + "'"));
         if (rm) j.done = rm;
+      }
+      // 上面找不到的話：用機台事件（Trace 或 SML）裡同一台、同一個 Port 的盒子到站／移走
+      if (!j.done) {
+        const want = j.kind === 'in' ? 'arrive' : 'remove';
+        const c = S.carrier.find(x => x.kind === want && near(x) && (!x.eqp || !j.eqp || x.eqp === j.eqp) && (!x.port || !j.port || x.port === j.port) && (!x.foup || x.foup === j.foup));
+        if (c) { j.done = c.ev; j.doneBy = c; }
       }
       // 同一個盒號、時間最接近的批號（CMD 可能比 Trace 早結束，所以容許到最後一筆紀錄後 2 小時）
       const cands = S.lots.filter(L => L.cassettes.has(j.foup) && j.ts >= L.first - 30 * MIN && j.ts <= L.last + 2 * HOUR);
@@ -2248,6 +2473,18 @@
       if (m) recs.push({ ts: j.ts, ev: j.ev, src: 'CMD', eqp: j.eqp, port: j.port, conn: m[1], status: m[2], access: m[3], why: '要貨失敗訊息' });
     }
     recs.sort((a, b) => a.ts - b.ts);
+    // 派工系統（RTD）這台機台的模式：只出現在要貨／退盒的回覆訊息裡（RTD_Mode、RTD_Port_Status）
+    //   RTD_Mode:SELECT → 派工系統是選批模式，EAP 自己要貨會被拒絕；空值 → 派工系統沒設定；要貨成功 → 推定是 AUTO；「Port 不存於系統中」→ 派工系統沒登記這個 Port
+    const rtd = [];
+    for (const j of S.jobs || []) {
+      const t = j.msg || '', what = j.kind === 'in' ? '要貨' : '退盒';
+      const base = { ts: j.ts, ev: j.ev, src: j.src, eqp: j.eqp, port: j.port };
+      const m = t.match(/RTD_Mode:(\w*)\s*\|\s*RTD_Port_Status:(\w*)/);
+      if (m) rtd.push(Object.assign(base, { mode: m[1] || '空', portSt: m[2] || '', why: what + '失敗訊息' + (m[1] ? '' : '（RTD_Mode 是空的）') }));
+      else if (/不存於系統中/.test(t)) rtd.push(Object.assign(base, { mode: '未登記', portSt: '', why: what + '失敗：派工系統沒有 ' + (j.port || '這個 Port') }));
+      else if (j.ok && j.kind === 'in') rtd.push(Object.assign(base, { mode: 'AUTO', portSt: '', why: '要貨成功（' + j.id + '），推定派工系統是 AUTO' }));
+    }
+    rtd.sort((a, b) => a.ts - b.ts);
     // 只留「有變化」的紀錄，另外記下每個機台、Port 的全部紀錄供查詢
     const last = new Map(), changes = [];
     for (const x of recs) {
@@ -2258,7 +2495,7 @@
       if (!p || x.changed.length) changes.push(x);
       last.set(k, x);
     }
-    return { recs, changes, last };
+    return { recs, changes, last, rtd };
   }
 
   // 某時間點某機台（Port）的存取模式：取之前 12 小時內最近一筆；沒有的話取之後 1 小時內最早一筆
@@ -2272,12 +2509,40 @@
     return before || after;
   }
 
-  const MODE_TXT = { AUTO: '天車', MANUAL: '人工' };
+  const MODE_TXT = { AUTO: '天車', MANUAL: '人工', UNK: '不確定', SEL: '天車（手動派貨）' };
   function modeBadge(m) {
     if (!m) return '<span class="muted">—</span>';
-    return flowBadge(m.kind === 'AUTO' ? 'auto' : 'manual', MODE_TXT[m.kind]);
+    const one = (k, pre) => flowBadge(k === 'AUTO' || k === 'SEL' ? 'auto' : k === 'MANUAL' ? 'manual' : 'before', (pre || '') + MODE_TXT[k]);
+    if (!m.load && !m.unload) return one(m.kind);
+    const a = m.load && m.load.kind, b = m.unload && m.unload.kind;
+    if (a && a === b) return one(a);
+    return [a ? one(a, '上 ') : '', b ? one(b, '下 ') : ''].filter(Boolean).join(' ');
   }
 
+  /* 派工系統主動送的派工檢查（PRE_RUN_CHECK）之後多久盒子到站。
+     到站時間依序取：機台回報到站（Trace／SML）、FOUP_INSTALL_EQP(_CHECK)、帶這個盒號的 GET_LOT_INFO，都沒有就用進站時間。
+     5 分鐘內到站才算（10/29 天車搬入是 1.5～2 分鐘） */
+  function rtdDelivery(L, tIn, eqp, arr) {
+    const evs = L.events.concat((L.loose || []).map(x => x.e));
+    const prc = evs.filter(e => e.tag === 'PRE_RUN_CHECK' && e.ts <= tIn && e.ts >= tIn - 30 * MIN).pop();
+    if (!prc) return null;
+    const okEv = evs.find(e => e.tag === 'REPORT_MSG' && (e.data || {}).EVENT === 'EAP_PRE_RUN_CHECK' && e.ts >= prc.ts && e.ts <= tIn);
+    if (okEv && okEv.cat === 'fail') return null;
+    const base = okEv ? okEv.ts : prc.ts;
+    let arrive = null, how = '';
+    if (arr && arr.ts >= base && arr.ts <= tIn) { arrive = arr.ts; how = '機台回報到站'; }
+    if (arrive == null) {
+      const fi = evs.filter(e => e.ts >= base && e.ts <= tIn && (/FOUP_INSTALL/.test((e.data || {}).EVENT || '') || (e.tag === 'GET_LOT_INFO' && (!e.cassette || L.cassettes.has(e.cassette))))).sort((a, b) => a.ts - b.ts)[0];
+      if (fi) { arrive = fi.ts; how = fi.tag === 'GET_LOT_INFO' ? '讀到盒號、查批號' : '盒子放上機台'; }
+    }
+    if (arrive == null) { arrive = tIn; how = '以進站時間計'; }
+    if (arrive - base > 5 * MIN) return null;
+    return { prc, okEv, base, arrive, how };
+  }
+
+  /* 上貨、下貨分開判斷，因為常常不一樣（例如人工放上、天車搬走）：
+     上貨：有成功的搬入指令才算天車；Port 是 AUTO 但沒有成功的搬入指令（例如要貨都因 RTD Mode 不是 AUTO 失敗）→ 不確定；MANUAL → 人工
+     下貨：有成功的搬出指令（TransferJobID）→ 天車；搬出指令失敗（例如 Access Mode 不是 AUTO）→ 人工；都沒有就看出站時的存取模式 */
   function markModes() {
     for (const j of S.jobs) {
       const x = accessAt(j.eqp, j.port, j.ts);
@@ -2285,18 +2550,178 @@
     }
     for (const L of S.lots) {
       L.mode = null;
-      const inJob = S.jobs.find(j => j.lot === L.lot && j.kind === 'in' && j.ok && j.done);
-      if (inJob) { L.mode = { kind: 'AUTO', why: '有搬入指令 ' + inJob.id + '，盒子在指令產生後 ' + fmtDur(inJob.done.ts - inJob.ts) + ' 到達' }; continue; }
-      const eqp = [...L.eqps][0], port = [...L.ports][0];
-      const t = L.mvin != null ? L.mvin : L.first;
-      const x = eqp && (accessAt(eqp, port ? 'P0' + port : '', t) || accessAt(eqp, '', t));
-      if (x && MODE_TXT[x.access]) L.mode = { kind: x.access, why: '依 ' + fmt(x.ts, false) + ' ' + x.port + ' 的存取模式 ' + x.access + (x.access === 'MANUAL' ? '，前面沒有成功的搬入指令' : '') };
+      const eqp = L.mach || [...L.eqps][0], port = [...L.ports][0];
+      const sameEqp = j => !j.eqp || !eqp || j.eqp === eqp || L.eqps.has(j.eqp);
+      const portId = port ? 'P0' + port : '';
+      const acc = t => eqp && (accessAt(eqp, portId, t) || accessAt(eqp, '', t));
+      // 上貨
+      const tIn = L.mvin != null ? L.mvin : L.first;
+      let load = null;
+      const inJob = S.jobs.find(j => j.kind === 'in' && j.ok && sameEqp(j) && (isLotAt(L, j.lot, j.ts) || (j.foup && L.cassettes.has(j.foup))) && j.ts <= tIn + MIN && j.ts >= tIn - 2 * HOUR);
+      if (L.mvin == null && !inJob) { /* 沒進站（例如只做派工檢查的測試批）：不判斷 */ }
+      else if (inJob) load = { kind: 'AUTO', why: '有搬入指令 ' + inJob.id + (inJob.done ? '，盒子在指令產生後 ' + fmtDur(inJob.done.ts - inJob.ts) + ' 到達' : '（沒看到到達紀錄）') };
+      else {
+        const x = acc(tIn);
+        const failed = S.jobs.filter(j => j.kind === 'in' && !j.ok && sameEqp(j) && (!j.port || !portId || j.port === portId) && j.ts <= tIn && j.ts >= tIn - 2 * HOUR);
+        const fw = failed.length ? '；進站前 2 小時內這個 Port 要貨 ' + failed.length + ' 次，全部失敗' + (/RTD Mode不是AUTO/.test(failed[failed.length - 1].msg || '') ? '（RTD Mode 不是 AUTO）' : '') : '';
+        const arr = [...S.carrier].reverse().find(c => c.kind === 'arrive' && c.ts <= tIn && c.ts >= tIn - HOUR && (!c.eqp || !eqp || c.eqp === eqp));
+        const aw = arr ? '；機台在 ' + fmt(arr.ts, false).slice(-8) + ' 回報盒子到站（' + arr.logic + '），但前面沒有搬入指令' : '';
+        // 派工系統是 SELECT 時：製造部在派工系統手動選批派貨 → 派工系統送 PRE_RUN_CHECK → 天車把盒子夾過來。
+        // 不經 EAP 要貨（DEMAND_PROD 會被「RTD Mode不是AUTO」拒絕），所以 EAP 沒有搬入指令，但一樣是天車上貨
+        const rtd = rtdDelivery(L, tIn, eqp, arr);
+        const recentManual = x && x.access === 'MANUAL' && rtd && rtd.arrive - x.ts < 30 * MIN;
+        if (rtd && !recentManual) {
+          const rm = (S.ports.rtd || []).filter(r => r.eqp === eqp && r.mode !== '未登記' && r.ts <= rtd.arrive + 30 * MIN && rtd.arrive - r.ts < 12 * HOUR).pop();
+          load = { kind: 'SEL', why: '製造部手動派貨（派工模式 ' + (rm ? rm.mode === '空' ? '未設定，' + fmt(rm.ts, false).slice(-8) + ' 的紀錄' : rm.mode + '，' + fmt(rm.ts, false).slice(-8) + ' 的紀錄' : '沒有紀錄') + '）：' +
+            '派工系統 ' + fmt(rtd.prc.ts, false).slice(-8) + ' 送派工檢查（PRE_RUN_CHECK）' + (rtd.okEv ? '，' + fmt(rtd.okEv.ts, false).slice(-8) + ' 通過' : '') +
+            '，' + fmtDur(rtd.arrive - rtd.base) + ' 後天車把盒子放上機台（' + rtd.how + '）。這種派貨不經 EAP 要貨，所以沒有搬入指令' + fw +
+            (x && x.access === 'MANUAL' ? '。最後一次看到 Port 是 MANUAL（' + fmt(x.ts, false) + '），之後沒有紀錄；天車放貨時 Port 應已切 AUTO' : '') };
+        }
+        else if (x && x.access === 'AUTO') load = { kind: 'UNK', why: 'Port 是 AUTO（' + fmt(x.ts, false) + '），但沒有成功的搬入指令' + fw + aw + '，可能是人工放上或用其他方式派車，log 無法確定' };
+        else if (x && x.access === 'MANUAL') load = { kind: 'MANUAL', why: '進站時 ' + x.port + ' 的存取模式 MANUAL（' + fmt(x.ts, false) + '），沒有成功的搬入指令' };
+      }
+      // 下貨
+      let unload = null;
+      const tOut = L.mvout != null ? L.mvout : L.jobEnd != null ? L.jobEnd : null;
+      if (tOut != null) {
+        const outs = S.jobs.filter(j => j.kind === 'out' && sameEqp(j) && (isLotAt(L, j.lot, j.ts) || (j.foup && L.cassettes.has(j.foup))) && j.ts >= tOut - 2 * MIN && j.ts <= tOut + HOUR);
+        const ok = outs.find(j => j.ok), bad = outs.find(j => !j.ok);
+        if (ok) unload = { kind: 'AUTO', why: '有搬出指令 ' + ok.id + (ok.done ? '，盒子在指令產生後 ' + fmtDur(ok.done.ts - ok.ts) + ' 被取走' : '（log 裡沒看到盒子被取走的紀錄）') };
+        else if (bad) unload = { kind: 'MANUAL', why: '搬出指令產生失敗：' + String(bad.msg || '').split(',')[0].slice(0, 80) };
+        else { const x = acc(tOut); if (x && MODE_TXT[x.access]) unload = { kind: x.access === 'AUTO' ? 'UNK' : 'MANUAL', why: '沒有搬出指令紀錄，出站時存取模式 ' + x.access }; }
+      }
+      if (!load && !unload) continue;
+      const kind = load && unload ? (load.kind === unload.kind ? load.kind : 'MIX') : (load || unload).kind;
+      L.mode = { kind, load, unload, why: [load ? '上貨：' + load.why : '', unload ? '下貨：' + unload.why : ''].filter(Boolean).join('。') };
     }
+    const pool = lotAlarmPool(S.ev);
+    for (const L of S.lots) L.xfer = xferAlarms(L, pool);
+  }
+
+  /* 上下貨期間的機台警報（不在「進站～出站」裡，所以作業期間的警報卡片看不到）：
+     上貨：派工檢查（或搬入指令）到進站；沒有的話取進站前 10 分鐘
+     下貨：出站（沒有就用作業結束）到盒子被取走後 2 分鐘；沒看到取走就到搬出指令後 15 分鐘（再沒有就出站後 15 分鐘）
+     兩段都不超過同一台機台下一批的第一筆紀錄。E84 是天車和 Load Port 的交握，這兩段的 E84 警報代表天車放貨／取貨的交握出問題 */
+  function xferAlarms(L, pool) {
+    const eqp = L.mach || [...L.eqps][0] || '';
+    const sameEqp = j => !j.eqp || !eqp || j.eqp === eqp || L.eqps.has(j.eqp);
+    const mine = (j, kind) => j.kind === kind && sameEqp(j) && (isLotAt(L, j.lot, j.ts) || (j.foup && L.cassettes.has(j.foup)));
+    const next = S.lots.filter(o => o !== L && (o.mach || [...o.eqps][0]) === eqp && o.first > (L.mvin != null ? L.mvin : L.first)).sort((a, b) => a.first - b.first)[0];
+    const cap = next ? next.first : Infinity;
+    const out = { load: null, unload: null };
+    const pick = (lo, hi) => pool.filter(a => {
+      const q = a.eqp || (a.src === 'CMD' && S.mach ? S.mach.get(a.file) : '') || '';
+      return a.ts >= lo && a.ts <= hi && (!q || q.startsWith('dir:') || !eqp || q === eqp || L.eqps.has(q));
+    });
+    if (L.mvin != null) {
+      const evs = L.events.concat((L.loose || []).map(x => x.e));
+      const prc = evs.filter(e => e.tag === 'PRE_RUN_CHECK' && e.ts <= L.mvin && e.ts >= L.mvin - 30 * MIN)[0];
+      const inJob = S.jobs.filter(j => mine(j, 'in') && j.ok && j.ts <= L.mvin && j.ts >= L.mvin - 2 * HOUR).pop();
+      const lo = prc ? prc.ts : inJob ? inJob.ts : L.mvin - 10 * MIN;
+      out.load = { lo, hi: L.mvin, from: prc ? '派工檢查' : inJob ? '搬入指令' : '進站前 10 分鐘', alarms: pick(lo, L.mvin) };
+    }
+    const tOut = L.mvout != null ? L.mvout : L.jobEnd;
+    if (tOut != null) {
+      const outJob = S.jobs.filter(j => mine(j, 'out') && j.ts >= tOut - 2 * MIN && j.ts <= tOut + HOUR)[0];
+      let hi = outJob && outJob.done ? outJob.done.ts + 2 * MIN : outJob ? outJob.ts + 15 * MIN : tOut + 15 * MIN;
+      const to = outJob && outJob.done ? '盒子被取走後 2 分鐘' : outJob ? '搬出指令後 15 分鐘' : '出站後 15 分鐘';
+      // 同一台機台換成別的盒子的搬運指令（例如另一個盒子退盒），之後的警報就不算這批
+      const other = S.jobs.find(j => j.foup && !L.cassettes.has(j.foup) && sameEqp(j) && j.ts > tOut && j.ts < hi);
+      // CMD 的搬運紀錄時間是回報時間，指令本身會早一點，所以往前留 1 分鐘
+      hi = Math.min(hi, cap, other ? other.ts - MIN : Infinity);
+      out.unload = { lo: tOut, hi, to, job: outJob, alarms: pick(tOut, hi) };
+    }
+    return out;
+  }
+
+  /* ---------- 機台模式時間軸 ----------
+     每台機台一張：連線、各 Port 存取模式、派工系統模式、上機批號，依時間畫成色帶。
+     一個狀態從這筆紀錄持續到下一筆不同的紀錄；第一筆之前沒有資料就留白。
+     顏色只分四類（天車可用／人工・本機／選批／其他），每段都寫出文字，不只靠顏色 */
+  const MT_CLASS = v => /^(ONLINE_REMOTE|AUTO)$/.test(v) ? 'mt-auto' : /^(ONLINE_LOCAL|MANUAL)$/.test(v) ? 'mt-manual' : v === 'SELECT' ? 'mt-select' : 'mt-other';
+  const MT_TXT = { ONLINE_REMOTE: '遠端 REMOTE', ONLINE_LOCAL: '本機 LOCAL', OFFLINE: '離線 OFFLINE', AUTO: 'AUTO', MANUAL: 'MANUAL', SELECT: 'SELECT', '空': '未設定', '未登記': '未登記' };
+  function machineTimeline() {
+    const P = S.ports || {};
+    const recs = (P.recs || []).filter(x => x.eqp), rtd = (P.rtd || []).filter(x => x.eqp);
+    const eqps = [...new Set(recs.map(x => x.eqp).concat(rtd.map(x => x.eqp)))].sort();
+    if (!eqps.length) return '';
+    // 最後一筆同狀態紀錄之後超過 30 分鐘都沒有紀錄：實線只畫到最後一筆後 10 分鐘，後面畫成「沒有紀錄」
+    const GAP = 30 * MIN, HOLD = 10 * MIN;
+    const segs = (list, val, end) => {
+      const out = [];
+      for (const x of list) {
+        const v = val(x);
+        if (!v) continue;
+        const cur = out[out.length - 1];
+        if (cur && cur.v === v && x.ts - cur.last <= GAP) { cur.n++; cur.last = x.ts; continue; }
+        if (cur) cur.to = x.ts;
+        out.push({ v, from: x.ts, last: x.ts, to: end, x, n: 1 });
+      }
+      return out;
+    };
+    const cards = eqps.map(eqp => {
+      const r = recs.filter(x => x.eqp === eqp && !/HeartBeat/.test(x.why) || (x.eqp === eqp && x.conn === 'OFFLINE'));
+      const rdAll = rtd.filter(x => x.eqp === eqp);
+      // 「Port 不存於系統中」是派工系統沒登記這個 Port，不是模式；另外寫成註記，沒有其他模式紀錄時才畫進來
+      const unreg = rdAll.filter(x => x.mode === '未登記');
+      const rd = rdAll.length > unreg.length ? rdAll.filter(x => x.mode !== '未登記') : rdAll;
+      const lots = S.lots.filter(L => L.mach === eqp || (!L.mach && L.eqps.has(eqp)));
+      const ts = r.map(x => x.ts).concat(rd.map(x => x.ts), lots.map(L => L.first), lots.map(L => L.last));
+      let lo = Math.min(...ts), hi = Math.max(...ts);
+      if (hi - lo < 10 * MIN) { lo -= 5 * MIN; hi += 5 * MIN; }
+      const pct = t => ((t - lo) / (hi - lo) * 100).toFixed(3);
+      const hm = t => fmt(t, false).slice(-8);
+      const bar = (s, label, extra) => {
+        const solidTo = s.to - s.last > GAP ? Math.min(s.to, s.last + HOLD) : s.to;
+        const w = Math.max(0.15, (solidTo - s.from) / (hi - lo) * 100);
+        const tip = label + '｜' + hm(s.from) + ' ～ ' + (solidTo >= hi ? '最後' : hm(solidTo)) + '（最後一筆 ' + hm(s.last) + '）' + (extra ? '｜' + extra : '');
+        let h = '<button class="mt-seg ' + MT_CLASS(s.v) + '" style="left:' + pct(s.from) + '%;width:' + w.toFixed(3) + '%" title="' + esc(tip) + '" data-act="ctx" data-id="' + s.x.ev.id + '"><span>' + esc(label) + '</span></button>';
+        if (solidTo < s.to) {
+          const gw = (s.to - solidTo) / (hi - lo) * 100;
+          h += '<span class="mt-gap" style="left:' + pct(solidTo) + '%;width:' + gw.toFixed(3) + '%" title="' + esc(hm(s.last) + ' 之後' + (s.to >= hi ? '' : '到 ' + hm(s.to)) + ' 沒有紀錄，這段期間的狀態不確定（最後看到的是 ' + label + '）') + '"><span>沒有紀錄</span></span>';
+        }
+        return h;
+      };
+      const lane = (name, sub, html) => '<div class="mt-lane"><div class="mt-name">' + name + (sub ? '<small>' + sub + '</small>' : '') + '</div><div class="mt-track">' + html + '</div></div>';
+      const lanes = [];
+      const conn = segs(r, x => x.conn, hi);
+      if (conn.length) lanes.push(lane('連線', '', conn.map(s => bar(s, MT_TXT[s.v] || s.v, '依據：' + s.x.why + (s.n > 1 ? '，同狀態 ' + s.n + ' 筆' : ''))).join('')));
+      const ports = [...new Set(r.map(x => x.port).filter(Boolean))].sort();
+      for (const p of ports) {
+        const a = segs(r.filter(x => x.port === p), x => x.access, hi);
+        if (a.length) lanes.push(lane(p + ' 存取模式', 'AUTO＝天車', a.map(s => bar(s, (MT_TXT[s.v] || s.v), '依據：' + s.x.why)).join('')));
+      }
+      const m = segs(rd, x => x.mode, hi);
+      lanes.push(lane('派工模式', 'RTD', m.length ? m.map(s => bar(s, MT_TXT[s.v] || s.v, s.x.why + (s.x.portSt ? '，RTD Port ' + s.x.portSt : ''))).join('')
+        : '<span class="mt-none">沒有紀錄（只出現在要貨／退盒的回覆訊息裡）</span>'));
+      if (lots.length) lanes.push(lane('上機批號', '進站～出站', lots.map(L => {
+        const a = L.mvin != null ? L.mvin : L.first, b = L.mvout != null ? L.mvout : L.last;
+        const ld = L.mode && L.mode.load ? '上貨 ' + MODE_TXT[L.mode.load.kind] : '';
+        const w = Math.max(0.4, (b - a) / (hi - lo) * 100);
+        return '<button class="mt-seg mt-lot" style="left:' + pct(a) + '%;width:' + w.toFixed(3) + '%" title="' + esc(L.vkey + '｜' + hm(a) + ' ～ ' + hm(b) + (ld ? '｜' + ld : '')) + '" data-act="openlot" data-lot="' + esc(L.vkey) + '"><span>' + esc(L.vkey) + '</span></button>';
+      }).join('')));
+      const tk = timeTicks(lo, hi, 8);
+      let prev = null;
+      const axis = tk.ticks.map(t => { const s = '<span style="left:' + pct(t) + '%">' + tickLabel(t, tk.step, prev) + '</span>'; prev = t; return s; }).join('');
+      const grid = tk.ticks.map(t => '<i style="left:' + pct(t) + '%"></i>').join('');
+      const ports0 = [...new Set(unreg.map(x => x.port).filter(Boolean))];
+      const note = unreg.length && rd !== rdAll ? '<p class="muted small" style="margin:4px 0 0">另外：派工系統沒有登記 ' + esc(ports0.join('、') || '這台的 Port') +
+        '（退盒／要貨失敗訊息「Port 不存於系統中」' + unreg.length + ' 次，' + hm(unreg[0].ts) + ' ～ ' + hm(unreg[unreg.length - 1].ts) + '），所以天車無法派車取貨</p>' : '';
+      return '<div class="mt-card"><h3>' + esc(eqp) + ' <span class="muted small">' + fmt(lo, false) + ' ～ ' + fmt(hi, false) + '</span></h3>' + note +
+        '<div class="mt-body"><div class="mt-grid">' + grid + '</div>' + lanes.join('') + '<div class="mt-lane mt-axisrow"><div class="mt-name"></div><div class="mt-axis">' + axis + '</div></div></div></div>';
+    });
+    const key = [['mt-auto', '天車可用（REMOTE、AUTO）'], ['mt-manual', '人工／本機（LOCAL、MANUAL）'], ['mt-select', '派工系統選批（SELECT）'], ['mt-other', '其他（離線、未設定、未登記）']]
+      .map(([c, t]) => '<span class="mt-key"><i class="' + c + '"></i>' + t + '</span>').join('');
+    return '<div class="card"><h2>機台模式時間軸</h2><p class="desc">每台機台的連線、各 Port 存取模式、派工系統（RTD）模式，和同一時間在機台上的批號。' +
+      '一個狀態從這筆紀錄持續到下一筆不同的紀錄，第一筆之前留白；超過 30 分鐘沒有任何紀錄的時段畫成虛線「沒有紀錄」，那段期間的狀態不確定；滑過色塊看起訖時間和依據，點色塊看原始紀錄，點批號打開批號頁。' +
+      '派工模式只出現在要貨／退盒的回覆訊息：<b>SELECT</b> 時 EAP 自己要貨會被拒絕（「RTD Mode不是AUTO」），改由派工系統選批後送派工檢查。</p>' +
+      '<div class="mt-keys">' + key + '</div>' + cards.join('') + '</div>';
   }
 
   function viewPorts() {
     const P = S.ports || { changes: [], last: new Map() };
-    if (!P.recs || !P.recs.length) return '<div class="card"><h2>機台與 Port 狀態</h2><div class="empty">沒有 SET_PORT_INFO 紀錄（需要 Trace，或 CMD 的要貨失敗訊息）</div></div>';
+    const tl = '';
+    if (!P.recs || !P.recs.length) return tl + '<div class="card"><h2>機台與 Port 狀態</h2><div class="empty">沒有 SET_PORT_INFO 紀錄（需要 Trace，或 CMD 的要貨失敗訊息）</div></div>';
     const cur = [...P.last.values()].sort((a, b) => (a.eqp + a.port).localeCompare(b.eqp + b.port));
     const curRows = cur.map(x => '<tr><td class="mono">' + esc(x.eqp) + '</td><td>' + esc(x.port) + '</td><td class="mono">' + esc(x.conn) + '</td><td>' + esc(x.status) + '</td>' +
       '<td>' + esc(x.access) + ' ' + (MODE_TXT[x.access] ? modeBadge({ kind: x.access }) : '') + '</td><td class="time"><button class="linkbtn" data-act="ctx" data-id="' + x.ev.id + '">' + fmt(x.ts, false) + '</button></td></tr>').join('');
@@ -2305,7 +2730,7 @@
       '<td class="mono">' + esc(x.eqp) + '</td><td>' + esc(x.port) + '</td><td class="mono">' + hl(x, 'conn') + '</td><td>' + hl(x, 'status') + '</td><td>' + hl(x, 'access') + '</td>' +
       '<td>' + (x.changed.length ? '變更：' + x.changed.map(f => ({ conn: '連線', status: 'Port 狀態', access: '存取模式' })[f]).join('、') : '<span class="muted">第一筆</span>') + '</td>' +
       '<td class="muted">' + esc(x.why) + '</td><td>' + srcTag(x.src) + '</td></tr>').join('');
-    return '<div class="card"><h2>機台與 Port 狀態</h2><p class="desc">來自 SET_PORT_INFO：EAP 用 S1F3 問機台後回報給系統。' +
+    return tl + '<div class="card"><h2>機台與 Port 狀態</h2><p class="desc">來自 SET_PORT_INFO：EAP 用 S1F3 問機台後回報給系統。' +
       '存取模式 <b>AUTO</b> = 天車上下貨，<b>MANUAL</b> = 人工上下貨。自動派工要同時符合：連線 ONLINE_REMOTE、Port IDLE、存取模式 AUTO、派工系統（RTD）這台機台設成 AUTO 且有登記這個 Port。' +
       '沒有 Trace 的時段用要貨失敗訊息裡的狀態補上。</p>' +
       '<h3>最後狀態</h3><div class="tbl-wrap"><table><thead><tr><th>機台</th><th>Port</th><th>連線</th><th>Port 狀態</th><th>存取模式</th><th>時間</th></tr></thead><tbody>' + curRows + '</tbody></table></div>' +
@@ -2385,7 +2810,7 @@
         }
         st.set(r.eqp + '|' + r.name, r.val);
       } else {
-        const e = it.e, L = S.lots.find(x => x.lot === e.lot);
+        const e = it.e, L = lotAt(e.lot, e.ts);
         const eqp = e.eqp || (L && [...L.eqps][0]) || '';
         const cur = lotOf(eqp, String(e.port));
         if (empty(cur) || cur === e.lot) continue;
@@ -2441,8 +2866,8 @@
   // 批號頁：EAP 什麼時候把這批寫進哪個 Port、記錄的內容、什麼時候清掉
   function gbCard(L) {
     const ch = (S.gb || { changes: [] }).changes.filter(c => c.port);
-    const sets = ch.filter(c => c.lot === L.lot);
-    const iss = ((S.gb || {}).issues || []).filter(i => i.lot === L.lot || i.old === L.lot);
+    const sets = ch.filter(c => isLotAt(L, c.lot, c.ts));
+    const iss = ((S.gb || {}).issues || []).filter(i => isLotAt(L, i.lot, i.ts) || isLotAt(L, i.old, i.ts));
     const issHtml = iss.length ? '<div class="flow-warn"><b style="color:var(--c-fail)">⚠ GB 變數有問題</b>' + gbIssueTable(iss) + '</div>' : '';
     if (!sets.length) return iss.length ? '<div class="flow"><div class="flow-head"><h3>EAP 記錄的 Port 資料</h3></div>' + issHtml + '</div>' : '';
     const out = sets.map(s => {
@@ -2491,7 +2916,7 @@
     const tiles = [['搬入指令', n(j => j.kind === 'in')], ['搬出指令', n(j => j.kind === 'out')], ['產生失敗', n(j => !j.ok)],
       ['平均搬入時間', (() => { const d = jobs.filter(j => j.kind === 'in' && j.done).map(j => j.done.ts - j.ts); return d.length ? fmtDur(Math.round(d.reduce((a, b) => a + b, 0) / d.length)) : '—'; })()]]
       .map(([k, v]) => '<div class="tile static"><div class="k">' + k + '</div><div class="v">' + (typeof v === 'number' ? num(v) : v) + '</div></div>').join('');
-    return '<div class="card"><h2>搬運指令</h2><p class="desc">EAP 向派工系統（RTD）要求搬入或搬出盒子的紀錄。' +
+    return machineTimeline() + '<div class="card"><h2>搬運指令</h2><p class="desc">EAP 向派工系統（RTD）要求搬入或搬出盒子的紀錄。' +
       '搬入：機台報「料已移走」（CEID 87501）後，DEMAND_PROD 呼叫 LoadPortDemandProd；搬出：機台報「可以卸盒」（CEID 87589）後，TAKE_OUT_FOUP 呼叫 LoadPortDemandTakeOutFOUP。' +
       '成功會回傳 TransferJobID（盒號 + 產生時間）。有 Trace 的時段資料最完整；沒有 Trace 時改用 CMD 的回報，沒有觸發時間。</p>' +
       '<div class="tiles">' + tiles + '</div>' +
@@ -2500,7 +2925,7 @@
   }
 
   function jobCard(L) {
-    const jobs = (S.jobs || []).filter(j => j.lot === L.lot);
+    const jobs = (S.jobs || []).filter(j => isLotAt(L, j.lot, j.ts));
     if (!jobs.length) return '';
     return '<div class="flow"><div class="flow-head"><h3>搬運指令　<span class="muted">這個批號的盒子被要求搬入或搬出的紀錄</span></h3></div>' +
       '<div class="tbl-wrap"><table>' + JOB_HEAD(false) + '<tbody>' + jobRows(jobs, false) + '</tbody></table></div></div>';
