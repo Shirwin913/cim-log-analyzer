@@ -353,3 +353,6 @@ table.steps tr.phase-row td { background: var(--hover); padding-top: 8px; paddin
 .ceid-eqp { border: 1px solid var(--border); border-radius: 8px; margin: 8px 0; padding: 6px 10px; }
 .ceid-eqp > summary { cursor: pointer; padding: 4px 0; }
 .ceid-eqp[open] > summary { margin-bottom: 6px; }
+
+.flow-ato { margin-top: 4px; }
+.flow-ato .badge { font-size: 11px; }

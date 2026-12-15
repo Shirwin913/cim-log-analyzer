@@ -158,6 +158,7 @@
     S.boxes = buildBoxes(S.ev);
     Object.assign(S, buildRuns(S.ev)); // 要在 buildGroups 之前：失敗分支的劇本會被標成「失敗回報」
     supplementSteps();
+    buildAutoTrackOut();
     S.jobs = buildJobs();
     S.arrivals = buildArrivals();
     S.ceidTbl = buildCeidTable();
@@ -469,6 +470,71 @@
       L.alarms = lotAlarms(L, alarms);
       L.alarmGroups = groupAlarms(L.alarms);
     }
+  }
+
+  /* ---------- 自動出帳（Auto Track Out） ----------
+     出站（MVOUT）劇本裡，EAP 會看旗標（AutoTrackOut_Flag／Auto_TrackOut_Flag）決定要不要呼叫 MES 的 WebService 自動出帳
+     （WS_AutoTrackOut、WS_BSM_AutoTrackOut…），結果只寫在 Trace。CMD 的 MVOUT／JOB_END 只有 DO_AUTO_TRACK_OUT 旗標。
+     結果分四種：ok 出帳成功；skip 服務有回但沒有出帳（例如「It will not auto track out」）；fail 服務回傳 False；off 旗標沒開、沒有呼叫 */
+  const ATO_ST = { ok: ['ok', '自動出帳成功'], skip: ['missing', '沒有自動出帳'], fail: ['fail', '自動出帳失敗'], off: ['before', '沒有啟用自動出帳'], unk: ['before', '看不到自動出帳結果'] };
+  function atoOfRun(r) {
+    const head = (r.lines[0] && r.lines[0].text) || '';
+    const lot = (head.match(/名稱:\s*LOT_?ID,\s*型態:\s*\w+,\s*值:\s*"([^"]*)"/i) || [])[1] || '';
+    // WebService 元件：名稱有 AutoTrackOut 的 WS_ 元件；或回傳訊息提到 Track Out 的（E0185179 是在 WS_FOCoS_AOI_Check 裡順便出帳，
+    // 回傳「action type:AutoTrackOut1stTrack out success.」）
+    const wsEv = r.lines.find(e => e.component && /^WS_/.test(e.component) && /執行後回傳|產生PD變數/.test(e.text || '') &&
+      (/AutoTrackOut/i.test(e.component) || [...((e.text || '').split('產生PD變數')[1] || '').matchAll(/內容:\s*"([^"]*)"/g)].some(m => /AutoTrackOut|Track ?out/i.test(m[1]))));
+    const flagCond = r.lines.find(e => /AutoTrackOut_Flag|Auto_TrackOut_Flag/i.test(e.text || '') && /條件\d+:/.test(e.text || ''));
+    if (!wsEv && !flagCond) return null;
+    const a = { run: r, lot, ts: r.ts, ev: wsEv || flagCond, comp: wsEv ? wsEv.component : '' };
+    if (!wsEv) {
+      // 旗標判斷：「Flag != True 成立」或「Flag == True 不成立」→ 沒開
+      const t = flagCond.text;
+      const off = /Flag\]\s*!=\s*TX\[True\][^\n]*?(?<!不)成立/i.test(t) || /Flag\]\s*==\s*TX\[True\][^\n]*不成立/i.test(t);
+      a.st = off ? 'off' : 'unk';
+      a.flag = (t.match(/判斷\s*"([^"]*)"/) || [])[1] || '';
+      a.msg = off ? '旗標 ' + (t.match(/TV\[(\w+)\]/) || [, 'AutoTrackOut_Flag'])[1] + ' 是 ' + (a.flag || 'False') + '，沒有呼叫自動出帳' : '';
+      return a;
+    }
+    const t = wsEv.text || '', pd = t.split('產生PD變數')[1] || '';
+    a.ret = (t.match(/執行後回傳:\s*(\S+)/) || [])[1] || '';
+    a.msg = ((pd.match(/名稱:\s*(?:out_Sys_Msg|ref_Message|out_\w*Msg\w*|ref_\w*Msg\w*),\s*型態:\s*\w+,\s*內容:\s*"([^"]*)"/i) || [])[1] || '').trim();
+    // PD 裡的訊息太長會被截成「......」；之後組回報訊息（MSG_TO_REPORT = 批號_AutoTrackOut_Result_訊息）的才是完整的
+    for (const e of r.lines) {
+      if (e.ts < wsEv.ts) continue;
+      const m = (e.text || '').match(/設定 TV\[MSG_TO_REPORT\] = "[^"]*?AutoTrackOut_Result_([^"]+)"/);
+      if (m && m[1].length > a.msg.replace(/\.{3,}$/, '').length) { a.msg = m[1].trim(); break; }
+    }
+    const tm = t.match(/拋送時間\s*:\s*([\d\- :,]+?)\s*,\s*收到的回覆時間\s*:\s*([\d\- :,]+?)\s*,/);
+    if (tm) { const p = s => Date.parse(s.trim().replace(' ', 'T').replace(',', '.')); a.wait = p(tm[2]) - p(tm[1]); if (!(a.wait >= 0)) a.wait = null; }
+    a.st = /^false$/i.test(a.ret) ? 'fail' : /will not auto track out|not track out|fail|失敗|錯誤/i.test(a.msg) ? 'skip' : /success|成功/i.test(a.msg) || /^true$/i.test(a.ret) ? 'ok' : 'unk';
+    return a;
+  }
+  function buildAutoTrackOut() {
+    const found = [];
+    for (const r of S.runs || []) if (r.name === 'MVOUT') { const a = atoOfRun(r); if (a) found.push(a); }
+    S.ato = found;
+    for (const L of S.lots) {
+      L.ato = null;
+      // 同批號、出站後 5 分鐘內（找不到出站時間就用這批的時間範圍）
+      const base = L.mvout != null ? L.mvout : L.last;
+      const c = found.filter(a => a.lot === L.lot && !a.used && a.ts >= base - 2 * MIN && a.ts - base < 5 * MIN);
+      c.sort((x, y) => Math.abs(x.ts - base) - Math.abs(y.ts - base));
+      if (c.length) { L.ato = c[0]; c[0].used = L.vkey; }
+      // CMD 的旗標（E0194458 的 MVOUT／JOB_END 才有）
+      const mv = L.events.filter(e => e.tag === 'MVOUT' && e.data && e.data.DO_AUTO_TRACK_OUT != null).pop();
+      if (mv) L.atoFlag = { val: String(mv.data.DO_AUTO_TRACK_OUT), ev: mv };
+      if (!L.ato && L.mvout != null && L.atoFlag) L.ato = { st: 'unk', ev: L.atoFlag.ev, msg: '這段時間沒有 Trace，只看到 CMD 出站帶 DO_AUTO_TRACK_OUT=' + L.atoFlag.val + '（這個旗標不代表結果：同一台機台旗標是 False 時，Trace 裡一樣有呼叫自動出帳）' };
+    }
+    for (const a of found) delete a.used;
+  }
+  function atoBadge(a) { const s = ATO_ST[a.st] || ATO_ST.unk; return flowBadge(s[0], s[1]); }
+  function atoLine(a) {
+    if (!a) return '';
+    return atoBadge(a) + (a.comp ? ' <span class="mono small">' + esc(a.comp) + '</span>' : '') +
+      (a.ret ? ' <span class="muted small">回傳 ' + esc(a.ret) + '</span>' : '') + (a.wait != null ? ' <span class="muted small">MES 回覆花了 ' + fmtDur(a.wait) + '</span>' : '') +
+      (a.msg ? '<div class="small" style="margin-top:2px">' + esc(a.msg) + '</div>' : '') +
+      (a.ev ? ' <button class="linkbtn small" data-act="ctx" data-id="' + a.ev.id + '">看原始紀錄</button>' : '');
   }
 
   /* ---------- 和成功批比對 ----------
@@ -1270,9 +1336,11 @@
         '<div class="flow-t">' + ((s.st === 'ok' || s.st === 'fail') ? fmt(s.ev.ts, false).slice(-8) + (s.gap != null ? '<span class="muted">　+' + fmtDur(s.gap) + '</span>' : '') :
           s.st === 'order' ? '出現在 ' + fmt(s.ev.ts, false).slice(-8) : '—') + '</div>' +
         '<div class="flow-s"><b class="fi"' + (s2.color ? ' style="color:' + s2.color + '"' : '') + '>' + s2.icon + '</b>' + s2.label +
-        (s.ev && s.ev.synth && (s.st === 'ok' || s.st === 'fail') ? ' <span class="muted small" title="CMD 沒有這筆，用 ' + s.ev.synth + ' 補上">來自 ' + s.ev.synth + '</span>' : '') + '</div></div>';
+        (s.ev && s.ev.synth && (s.st === 'ok' || s.st === 'fail') ? ' <span class="muted small" title="CMD 沒有這筆，用 ' + s.ev.synth + ' 補上">來自 ' + s.ev.synth + '</span>' : '') + '</div>' +
+        (s.k === 'MVOUT' && L.ato ? '<div class="flow-ato" title="' + esc((ATO_ST[L.ato.st] || ATO_ST.unk)[1] + (L.ato.msg ? '：' + L.ato.msg : '')) + '">' + atoBadge(L.ato) + '</div>' : '') + '</div>';
     }).join('');
     const notes = [];
+    if (L.ato) notes.push({ html: '自動出帳（Auto Track Out）：' + atoLine(L.ato) });
     if (F.retries) notes.push('進站 ' + (F.retries + 1) + ' 次（' + (F.runFail ? '有 ' + F.runFail + ' 筆 RUN_FAIL，' : '') + '中斷後重新上機），比對的是第 ' + ((L.mainAttempt || 0) + 1) + ' 次，詳見上面「上機紀錄」');
     if (L.fromTrace) notes.push('沒有這段時間的 CMD log，這批的步驟是從 Trace 劇本開頭帶入的 CMD 內容整理的（和 CMD 記的是同一筆指令），步驟上標「來自 Trace」');
     else if (L.supplemented && L.supplemented.length) notes.push('CMD 沒有記到部分步驟（例如 CMD 檔比較早結束），已用 ' + L.supplemented.join('、') + ' 補上，步驟上標「來自 …」');
@@ -1280,7 +1348,7 @@
     if (F.steps.some(s => s.st === 'pending')) notes.push('後面的步驟還沒出現：可能還在作業，或 log 在這之前就結束了');
     return '<div class="flow"><div class="flow-head"><h3>流程檢查　<span class="muted">依「' + esc(F.label) + '」標準流程比對</span></h3>' + flowBadge(F.vst, F.verdict) + '</div>' +
       '<div class="flow-steps">' + boxes + '</div>' +
-      (notes.length ? '<ul class="flow-notes">' + notes.map(t => '<li>' + esc(t) + '</li>').join('') + '</ul>' : '') +
+      (notes.length ? '<ul class="flow-notes">' + notes.map(t => '<li>' + (t.html || esc(t)) + '</li>').join('') + '</ul>' : '') +
       '<p class="muted small">點有時間的步驟可到時間軸看前後 30 秒。只比對帶批號的 CMD 紀錄，要貨（DEMAND_PROD）和盒子移走（FOUP_REMOVE）不帶批號，不在這裡檢查。</p></div>';
   }
 
@@ -1875,6 +1943,7 @@
       '<td class="mono recipe">' + esc(L.recipe || '—') + '</td><td>' + esc(L.oper || '—') + '</td><td class="num">' + esc(L.qty || '—') + '</td>' +
       '<td class="time">' + (L.mvin ? fmt(L.mvin, false) : '—') + '</td><td class="time">' + (L.mvout ? fmt(L.mvout, false) : '—') + '</td>' +
       '<td class="num nowrap">' + fmtDur(L.dur) + '</td><td class="nowrap">' + esc(L.status) + '</td>' +
+      '<td class="nowrap"' + (L.ato && L.ato.msg ? ' title="' + esc(L.ato.msg) + '"' : '') + '>' + (L.ato ? atoBadge(L.ato) : '<span class="muted">—</span>') + '</td>' +
       '<td class="nowrap">' + modeBadge(L.mode) + '</td><td class="nowrap">' + flowBadge(L.flow.vst, L.flow.verdict) + '</td>' +
       '<td class="num">' + (L.fails ? catBadge('fail').replace(CATS.fail.label, String(L.fails)) : '0') + '</td><td class="num">' + (L.alarms.length ? catBadge('alarm').replace(CATS.alarm.label, String(L.alarms.length)) : '0') + '</td><td class="num">' + L.events.length + '</td></tr>').join('');
     let detail = '';
@@ -1894,12 +1963,13 @@
       // 同一批跑好幾站：每一站一個按鈕切換
       const stations = L.visits.length > 1 ? '<div class="filters" style="margin:6px 0">' + L.visits.map((V, i) =>
         '<button class="chip' + (V === L ? ' on' : '') + '" data-act="openlot" data-lot="' + esc(V.vkey) + '">第 ' + (i + 1) + ' 站　' + esc([V.mach || [...V.eqps][0] || '', V.oper ? '站 ' + V.oper : ''].filter(Boolean).join(' ')) +
-        '　' + (V.mvin ? fmt(V.mvin, false) : fmt(V.first, false)) + '　' + esc(V.status) + (V.attempts.length > 1 ? '，重上 ' + (V.attempts.length - 1) + ' 次' : '') + '</button>').join('') +
+        '　' + (V.mvin ? fmt(V.mvin, false) : fmt(V.first, false)) + '　' + esc(V.status) + (V.ato && V.ato.st === 'ok' ? '，已自動出帳' : V.ato && (V.ato.st === 'skip' || V.ato.st === 'fail') ? '，沒有自動出帳' : '') + (V.attempts.length > 1 ? '，重上 ' + (V.attempts.length - 1) + ' 次' : '') + '</button>').join('') +
         '</div><p class="muted small" style="margin:0">這批在 ' + L.visits.length + ' 個站作業過（依機台和作業站分開），下面看的是第 ' + (L.visitIdx + 1) + ' 站。不同站各自算進出站、重上和流程。</p>' : '';
       detail = '<div class="card"><div class="card-head"><div><h2>批號 ' + esc(L.lot) + ' 的處理過程' + (L.visits.length > 1 ? '　<span class="muted">第 ' + (L.visitIdx + 1) + ' 站' + (L.mach ? ' ' + esc(L.mach) : '') + (L.oper ? '，站 ' + esc(L.oper) : '') + '</span>' : '') + '</h2>' + stations +
         '<p class="desc">盒號 ' + esc([...L.cassettes].join(', ')) + '　Recipe ' + esc(L.recipe || '—') + '　' + esc(L.status) +
         (L.dur != null ? '　進站到出站 ' + fmtDur(L.dur) : '') + (L.attempts.length > 1 ? '（第 ' + (L.mainAttempt + 1) + ' 次上機，共 ' + L.attempts.length + ' 次）' : '') + '。點任一列可到時間軸看前後 30 秒。</p>' +
-        '<p class="desc">上下貨方式：' + modeBadge(L.mode) + (L.mode && L.mode.why ? ' <span class="muted">' + esc(L.mode.why) + '</span>' : '') + '</p>' + xferAlarmHtml(L) + '</div>' +
+        '<p class="desc">上下貨方式：' + modeBadge(L.mode) + (L.mode && L.mode.why ? ' <span class="muted">' + esc(L.mode.why) + '</span>' : '') + '</p>' +
+        (L.ato ? '<p class="desc">自動出帳：' + atoLine(L.ato) + '</p>' : '') + xferAlarmHtml(L) + '</div>' +
         '<div class="filters" style="margin:0"><button class="btn small" data-act="lottl" data-lot="' + esc(L.lot) + '">在時間軸查看</button></div></div>' +
         attemptCard(L) + flowCard(L) + compareCard(L) + jobCard(L) + gbCard(L) + scanCard(L) + waferCard(L) + alarmCard(L) +
         '<div class="flow"><div class="flow-head"><h3>處理紀錄</h3><div class="seg">' +
@@ -1928,7 +1998,7 @@
       '<div class="filters"><input type="search" id="lotQ" placeholder="輸入批號或盒號（也可查 Recipe、機台）" value="' + esc(S.lotView.q) + '">' +
       '<span class="muted">' + lots.length + ' 個批號' + (q && S.boxes.size ? '，' + [...S.boxes.keys()].filter(b => b.toLowerCase().includes(q)).length + ' 個盒號' : '') + '</span></div>' + hits +
       (lots.length ? '<div class="tbl-wrap"><table><thead><tr><th>批號</th><th>盒號</th><th>Port</th><th>機台</th><th>Recipe</th><th>站別</th><th class="num">數量</th>' +
-        '<th>進站</th><th>出站</th><th class="num">處理時間</th><th>狀態</th><th>上下貨</th><th>流程檢查</th><th class="num">失敗</th><th class="num">警報</th><th class="num">事件</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+        '<th>進站</th><th>出站</th><th class="num">處理時間</th><th>狀態</th><th title="出站後 EAP 呼叫 MES 自動出帳（Auto Track Out）的結果，只有 Trace 看得到">自動出帳</th><th>上下貨</th><th>流程檢查</th><th class="num">失敗</th><th class="num">警報</th><th class="num">事件</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
         : '<div class="empty">' + (q ? '沒有符合「' + esc(S.lotView.q) + '」的批號' : '沒有找到批號資料（需要 CMD 或 Trace log）') + '</div>') + '</div>' + detail;
   }
 
@@ -2591,6 +2661,14 @@
       else if (/不存於系統中/.test(t)) rtd.push(Object.assign(base, { mode: '未登記', portSt: '', why: what + '失敗：派工系統沒有 ' + (j.port || '這個 Port') }));
       else if (j.ok && j.kind === 'in') rtd.push(Object.assign(base, { mode: 'AUTO', portSt: '', why: '要貨成功（' + j.id + '），推定派工系統是 AUTO' }));
     }
+    // 派工系統送派工檢查（PRE_RUN_CHECK）後盒子到站，但 EAP 沒有要貨、沒有搬運單 → 是派工系統選批派貨，推斷當時是 SELECT。
+    // AUTO 模式下派工系統也會送派工檢查，但那時 EAP 有搬入指令（到站會對到那筆指令，不會出現在這裡），所以不會誤判
+    const hms = t => fmt(t, false).slice(-8);
+    for (const a of S.arrivals || []) {
+      if (!a.prc || !a.eqp) continue;
+      rtd.push({ ts: a.prc.ts, ev: a.prc, src: a.prc.synth ? 'Trace' : 'CMD', eqp: a.eqp, port: a.port, mode: 'SELECT', portSt: '', inferred: true,
+        why: '推斷：派工系統 ' + hms(a.prc.ts) + ' 送派工檢查' + (a.lot || a.prc.lot ? '（' + (a.lot || a.prc.lot) + '）' : '') + '，' + hms(a.ts) + ' 盒子到站，EAP 沒有要貨也沒有搬運單，所以是派工系統選批派貨' });
+    }
     rtd.sort((a, b) => a.ts - b.ts);
     // 只留「有變化」的紀錄，另外記下每個機台、Port 的全部紀錄供查詢
     const last = new Map(), changes = [];
@@ -2678,7 +2756,7 @@
         const rtd = rtdDelivery(L, tIn, eqp, arr);
         const recentManual = x && x.access === 'MANUAL' && rtd && rtd.arrive - x.ts < 30 * MIN;
         if (rtd && !recentManual) {
-          const rm = (S.ports.rtd || []).filter(r => r.eqp === eqp && r.mode !== '未登記' && r.ts <= rtd.arrive + 30 * MIN && rtd.arrive - r.ts < 12 * HOUR).pop();
+          const rm = (S.ports.rtd || []).filter(r => r.eqp === eqp && r.mode !== '未登記' && !r.inferred && r.ts <= rtd.arrive + 30 * MIN && rtd.arrive - r.ts < 12 * HOUR).pop();
           load = { kind: 'SEL', why: '製造部手動派貨（派工模式 ' + (rm ? rm.mode === '空' ? '未設定，' + fmt(rm.ts, false).slice(-8) + ' 的紀錄' : rm.mode + '，' + fmt(rm.ts, false).slice(-8) + ' 的紀錄' : '沒有紀錄') + '）：' +
             '派工系統 ' + fmt(rtd.prc.ts, false).slice(-8) + ' 送派工檢查（PRE_RUN_CHECK）' + (rtd.okEv ? '，' + fmt(rtd.okEv.ts, false).slice(-8) + ' 通過' : '') +
             '，' + fmtDur(rtd.arrive - rtd.base) + ' 後天車把盒子放上機台（' + rtd.how + '）。這種派貨不經 EAP 要貨，所以沒有搬入指令' + fw +
@@ -2799,7 +2877,15 @@
         if (a.length) lanes.push(lane(p + ' 存取模式', 'AUTO＝天車', a.map(s => bar(s, (MT_TXT[s.v] || s.v), '依據：' + s.x.why)).join('')));
       }
       const m = segs(rd, x => x.mode, hi);
-      lanes.push(lane('派工模式', 'RTD', m.length ? m.map(s => bar(s, MT_TXT[s.v] || s.v, s.x.why + (s.x.portSt ? '，RTD Port ' + s.x.portSt : ''))).join('')
+      const rdWhy = s => {
+        let w = s.x.why + (s.x.portSt ? '，RTD Port ' + s.x.portSt : '');
+        if (s.x.inferred) {
+          const ok = rd.find(x => !x.inferred && x.mode === s.v && x.ts >= s.from && x.ts <= s.last);
+          w += ok ? '；' + hm(ok.ts) + ' ' + ok.why + '確認是 ' + s.v : '；這段沒有要貨回覆訊息可以確認';
+        }
+        return w;
+      };
+      lanes.push(lane('派工模式', 'RTD', m.length ? m.map(s => bar(s, MT_TXT[s.v] || s.v, rdWhy(s))).join('')
         : '<span class="mt-none">沒有紀錄（只出現在要貨／退盒的回覆訊息裡）</span>'));
       if (lots.length) lanes.push(lane('上機批號', '進站～出站', lots.map(L => {
         const a = L.mvin != null ? L.mvin : L.first, b = L.mvout != null ? L.mvout : L.last;
@@ -2821,7 +2907,8 @@
       .map(([c, t]) => '<span class="mt-key"><i class="' + c + '"></i>' + t + '</span>').join('');
     return '<div class="card"><h2>機台模式時間軸</h2><p class="desc">每台機台的連線、各 Port 存取模式、派工系統（RTD）模式，和同一時間在機台上的批號。' +
       '一個狀態從這筆紀錄持續到下一筆不同的紀錄，第一筆之前留白；超過 30 分鐘沒有任何紀錄的時段畫成虛線「沒有紀錄」，那段期間的狀態不確定；滑過色塊看起訖時間和依據，點色塊看原始紀錄，點批號打開批號頁。' +
-      '派工模式只出現在要貨／退盒的回覆訊息：<b>SELECT</b> 時 EAP 自己要貨會被拒絕（「RTD Mode不是AUTO」），改由派工系統選批後送派工檢查。</p>' +
+      '派工模式只出現在要貨／退盒的回覆訊息：<b>SELECT</b> 時 EAP 自己要貨會被拒絕（「RTD Mode不是AUTO」），改由派工系統選批後送派工檢查。' +
+      '另外，派工系統送派工檢查後盒子到站、EAP 卻沒有要貨也沒有搬運單，也推斷當時是 SELECT，從派工檢查那一刻開始畫（滑過色塊會寫「推斷」）。</p>' +
       '<div class="mt-keys">' + key + '</div>' + cards.join('') + '</div>';
   }
 
