@@ -134,9 +134,11 @@
         cat: null, tag: cmd, title: '', text: line, data: d,
       };
       if (d) {
-        ev.lot = pick(d, ['LOT_ID', 'LOTID']);
-        ev.cassette = pick(d, ['CASSETTEID']);
-        ev.port = pick(d, ['PORTID']);
+        // 有些 EAP 用 "0" 代表空值（例如 FOUP_REMOVE 的 LOT_ID、CASSETTEID、PORTID 都是 "0"）
+        const nz = v => v === '0' ? null : v;
+        ev.lot = nz(pick(d, ['LOT_ID', 'LOTID']));
+        ev.cassette = nz(pick(d, ['CASSETTEID']));
+        ev.port = nz(pick(d, ['PORTID']));
         ev.eqp = pick(d, ['EQP_Name', 'EQP_NAME', 'MACH_NAME']);
         ev.recipe = pick(d, ['RECIPE_NAME', 'RECIPE']);
         ev.title = cmdTitle(cmd, d);
@@ -147,10 +149,23 @@
           ev.alarmClear = !isAlarmSet(d.ALCD);
         }
         if (String(d.ACTION_RESULT) === 'False') ev.cat = 'fail';
+        // 另一種回報格式：Event／StatusDesc／Status（例如 EAP_EQP_AUTOSPC 量測資料檢查）
+        if (/^false$/i.test(String(d.Status)) && (d.Event || d.StatusDesc)) ev.cat = 'fail';
+        if (cmd === 'REPORT_MSG' && !d.EVENT && d.Event) ev.title = [val(d.Event), val(d.StatusDesc)].filter(Boolean).join('  ');
+        // SPC 上傳：Out_Result false 代表 SPC 系統沒收下這筆量測資料
+        if (cmd === 'UpLoad_SPC_DATA' && /^false$/i.test(String(d.Out_Result))) {
+          ev.cat = 'fail';
+          ev.title = 'SPC 上傳失敗  ' + [val(d.in_VALUE_NAME), val(d.in_DCOP), val(d.in_SCHEDULE)].filter(Boolean).join('  ');
+        }
         const r = val(d.RESULT);
         if (r && !/^(OK|TRUE|PASS|SUCCESS)$/i.test(r)) ev.cat = 'fail';
         // RUN_FAIL：EAP 通知這批作業失敗（例如 Other_Mach_MVIN_Result_Fail），沒有 RESULT 欄位
         if (cmd === 'RUN_FAIL') ev.cat = 'fail';
+        // 有些機台（例如 E0194467）沒有 JOB_STATUS，作業開始／結束記在 AFDC_UPLOAD 的 EVENT：當成同一種紀錄
+        if (cmd === 'AFDC_UPLOAD' && /^JOB_(START|END)$/.test(d.EVENT || '')) {
+          ev.tag = 'JOB_STATUS'; ev.afdc = true; d.JOB_STATUS = d.EVENT;
+          ev.title = cmdTitle('JOB_STATUS', d) + '  （AFDC_UPLOAD）';
+        }
       } else {
         ev.title = m[4].slice(0, 200);
       }
@@ -165,7 +180,9 @@
 
   const SML_HEAD = new RegExp('^' + TS + ' \\[(\\w+)\\] /\\*.*?(Rcvd|Sent)\\s*\\*/\\s*$');
   const SML_MSG = /^(\w*):\s*'(S\d+F\d+)'\s*\/\*\s*Name=(\S*)(.*?)\*\/\s*$/;
-  const SML_LEAF = /^\s*<(A|B|BOOLEAN|Boolean|BOOL|U1|U2|U4|U8|I1|I2|I4|I8|F4|F8|J)\s*\[(\d+)\]\s*(.*?)>\s*(?:\/\*.*\*\/)?\s*$/;
+  const SML_LEAF = /^\s*<(A|B|BOOLEAN|Boolean|BOOL|U1|U2|U4|U8|I1|I2|I4|I8|F4|F8|J)\s*\[(\d+)\]\s*(.*?)>\s*(?:\/\*\s*Name=(\w*).*\*\/)?\s*$/;
+  // 這些訊息把每個值留下來，給機台常數對照、連線狀態、製程數值收集分析用
+  const SML_KEEP = new Set(['S1F3', 'S1F4', 'S2F13', 'S2F14', 'S2F15', 'S2F16', 'S2F23', 'S2F24', 'S6F11', 'S6F19', 'S6F20']);
 
   function smlLeaves(bodyLines) {
     const leaves = [];
@@ -177,7 +194,7 @@
         const q = v.match(/^'(.*)'$/s);
         v = q ? q[1] : v;
       }
-      leaves.push({ type: m[1], value: v });
+      leaves.push(m[4] ? { type: m[1], value: v, name: m[4] } : { type: m[1], value: v });
     }
     return leaves;
   }
@@ -218,6 +235,11 @@
         const leaves = smlLeaves(body);
         const sf = ev.tag;
         ev.title = sf + ' ' + ev.name;
+        if (SML_KEEP.has(sf)) ev.leaves = leaves;
+        // 製程數值（TraceDataSend）：TRID、機台自己標的時間、各數值
+        if (sf === 'S6F1' && leaves.length >= 3) { ev.trid = String(leaves[0].value); ev.stime = String(leaves[2].value); ev.vals = leaves.slice(3).map(x => x.value); }
+        // Function 0：對方中止這筆交易（例如機台離線時拒絕 EAP 的查詢），app.js 會補上被拒絕的是哪一筆
+        if (/^S\d+F0$/.test(sf)) { ev.cat = 'fail'; ev.title = sf + ' 中止交易（沒有回覆）'; }
         if (sf === 'S5F1' && leaves.length >= 3) {
           ev.alid = String(leaves[1].value);
           ev.altx = leaves[2].value;
@@ -334,5 +356,5 @@
     return { info, events };
   }
 
-  return { decode, detectType, parseCMD, parseSML, parseTrace, parseFile, isAlarmSet };
+  return { decode, detectType, parseCMD, parseSML, parseTrace, parseFile, isAlarmSet, SML_LEAF };
 });
