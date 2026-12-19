@@ -305,6 +305,14 @@
     if (ev.level === 'ERROR') ev.cat = 'error';
     else if (ev.level === 'WARN') ev.cat = /逾時|timeout/i.test(ev.text) ? 'timeout' : 'warn';
     else if (/逾時|timeout/i.test(ev.msg) && !/Timeout設定/.test(ev.msg)) ev.cat = 'timeout';
+    // EAP 呼叫外部服務時必要參數是空的：對方回「[in_XXX] item is empty」、回傳 False，但 Trace 只記 INFO
+    const emp = !ev.cat && /執行後回傳:\s*False/i.test(ev.text) && ev.text.match(/\[(\w+)\] item is empty/);
+    if (emp) {
+      const method = (ev.text.match(/呼叫的方法名稱:\s*(\S+)/) || [])[1] || '';
+      ev.cat = 'fail'; ev.noLot = true; // 設定問題，和當時的批號無關
+      ev.emptyArg = { method, arg: emp[1] };
+      ev.title = 'EAP 呼叫 ' + method + ' 失敗：參數 ' + emp[1] + ' 是空的';
+    }
     delete ev.msg;
   }
 

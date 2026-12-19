@@ -34,7 +34,7 @@
     anom: { cat: '', open: null, by: 'cause', openLot: null, openSub: null, openInc: null },
     lotView: { q: '', sel: null, withOthers: true, raw: false },
     scenView: { q: '', sort: 'max' },
-    paramView: { q: '', sel: null },
+    paramView: { q: '', sel: null, lot: '', at: null, mode: 'param', eqp: '', ceid: '', handled: false },
     fdcView: { open: null },
   };
   function defaultTl() {
@@ -92,7 +92,27 @@
     if (autoHide) statusTimer = setTimeout(() => { el.hidden = true; }, autoHide);
   }
 
-  async function loadFiles(list) {
+  let loadQueue = Promise.resolve();
+  function loadFiles(list) {
+    const task = loadQueue.then(() => loadBatch(list));
+    loadQueue = task.catch(err => { console.error(err); status('載入失敗：' + err.message, 10000); });
+    return loadQueue;
+  }
+  async function parseAsync(name, buf) {
+    // file:// 下 Worker 可能被瀏覽器禁止；保留原本的離線解析方式。
+    if (typeof Worker === 'undefined' || location.protocol === 'file:') return P.parseFile(name, buf);
+    let worker;
+    try {
+      worker = new Worker('js/parser-worker.js');
+      return await new Promise((resolve, reject) => {
+        worker.onmessage = e => e.data.error ? reject(new Error(e.data.error)) : resolve(e.data.result);
+        worker.onerror = e => reject(new Error(e.message || 'Worker error'));
+        worker.postMessage({ name, buf });
+      });
+    } catch (err) { return P.parseFile(name, buf); }
+    finally { if (worker) worker.terminate(); }
+  }
+  async function loadBatch(list) {
     list = list.filter(f => f && f.size > 0);
     if (!list.length) { status('沒有可讀取的檔案（檔案是空的，或沒有選到檔案）', 5000); return; }
     let n = 0, added = 0, unknown = 0, failed = 0, dup = 0;
@@ -106,7 +126,8 @@
       try { buf = await f.arrayBuffer(); } catch (err) { failed++; console.warn('讀不到檔案', path, err); continue; }
       let name = f.name;
       if (S.files.some(x => x.info.name === name)) { let k = 2; while (S.files.some(x => x.info.name === name + ' (' + k + ')')) k++; name = name + ' (' + k + ')'; }
-      const r = P.parseFile(name, buf);
+      let r;
+      try { r = await parseAsync(name, buf); } catch (err) { failed++; console.warn("解析失敗", path, err); continue; }
       r.info.path = path;
       if (!r.info.type) unknown++;
       S.files.push({ info: r.info, events: r.events, on: !!r.info.type });
@@ -153,9 +174,21 @@
   function refreshActive() {
     const on = new Set(S.files.filter(f => f.on).map(f => f.info.name));
     S.ev = S.all.filter(e => on.has(e.file));
+    timelineCache = null;
+    if (!S.files.length) S.diag = null; // 重新整理時保留選的批號和改過的 LINE 草稿，全部清除才丟掉
+    S.bySrc = new Map(); S.byTag = new Map(); S.traceMachineCache = null; S.specCache = null;
+    for (const e of S.ev) {
+      for (const [m,k] of [[S.bySrc,e.src],[S.byTag,e.src+'|'+e.tag]]) {
+        let a=m.get(k); if (!a) m.set(k,a=[]); a.push(e);
+      }
+    }
+    for (const e of S.ev) delete e._lc;
     S.tidIdx = new Map();
     for (const e of S.ev) if (e.tid != null) { const a = S.tidIdx.get(e.tid); if (a) a.push(e); else S.tidIdx.set(e.tid, [e]); }
+    S.lotsById = null;
     S.lots = buildLots(S.ev);
+    S.lotsById = new Map();
+    for (const L of S.lots) { const a = S.lotsById.get(L.lot); if (a) a.push(L); else S.lotsById.set(L.lot, [L]); }
     attachLoose();
     S.boxes = buildBoxes(S.ev);
     Object.assign(S, buildRuns(S.ev)); // 要在 buildGroups 之前：失敗分支的劇本會被標成「失敗回報」
@@ -165,6 +198,7 @@
     S.arrivals = buildArrivals();
     S.ceidTbl = buildCeidTable();
     S.params = null; // 參數查詢的索引，用到時才建
+    S.ceidx = null;
     S.smlx = buildSml(); // 要在 buildPorts、buildGroups 之前：SML 的連線狀態要畫進時間軸，F0／S2F24 的標題要先補好
     S.ports = buildPorts();
     markModes();
@@ -175,6 +209,8 @@
     S.anomLot = attributeAnoms();
     S.incs = diagnose(); // 要在 attributeAnoms 之後：原因的影響要列出批號
     S.scen = buildScenarios(S.ev);
+    if (S.diag) { const L = S.lots.find(x => x.lot+'|'+x.mach+'|'+x.first === S.diag.draftKey); if (L) S.diag.key = L.vkey; } // 多載檔案後 #1、#2 會重排，跟著原本那一站
+    if (S.paramView.at) { const a = S.paramView.at, L = S.lots.find(x => x.lot === a.lot && x.mach === a.mach && x.first <= a.first && x.last >= a.first); S.paramView.lot = L ? L.vkey : ''; if (!L) S.paramView.at = null; }
     const days = new Set(S.ev.map(e => fmtDay(e.ts)));
     if (S.chartDay && !days.has(S.chartDay)) S.chartDay = '';
     const has = S.files.length > 0;
@@ -243,7 +279,7 @@
 
   // 同一批號在某個時間點是在哪一站（沒有剛好落在範圍內的就取時間最近的一站）
   function lotAt(lot, ts) {
-    const vs = S.lots.filter(L => L.lot === lot);
+    const vs = S.lotsById ? (S.lotsById.get(lot) || []) : S.lots.filter(L => L.lot === lot);
     if (vs.length < 2 || ts == null) return vs[0] || null;
     return vs.find(L => ts >= L.first - 10 * MIN && ts <= L.last + 10 * MIN) ||
       vs.slice().sort((a, b) => Math.min(Math.abs(ts - a.first), Math.abs(ts - a.last)) - Math.min(Math.abs(ts - b.first), Math.abs(ts - b.last)))[0];
@@ -583,25 +619,48 @@
     const dirOf = f => String(f.info.path || '').replace(/[^/\\]*$/, '');
     const f = S.files.find(x => x.info.name === file);
     const known = n => { const k = (S.mach && S.mach.get(n)) || tm.get(n); return k && !String(k).startsWith('dir:') ? k : ''; };
-    if (f) for (const g of S.files) if (dirOf(g) === dirOf(f) && known(g.info.name)) return known(g.info.name);
+    if (known(file)) return known(file);
+    if (f) { const local = [...new Set(S.files.filter(g => dirOf(g) === dirOf(f)).map(g => known(g.info.name)).filter(Boolean))]; if (local.length) return local.length === 1 ? local[0] : ''; }
     const all = [...new Set(S.files.map(g => known(g.info.name)).filter(Boolean))];
     return all.length === 1 ? all[0] : '';
   }
 
   // Trace ECS_COMPARE 劇本列出的規格：row_Rn_PARAMETERNAME、EAP_PROTOCOL（S2F13／S1F3）、EAP_PROTOCOL_VALUE（ECID／SVID）、TARGETVALUE、MIN／MAXVALUE
   function ecsSpecs() {
-    const spec = new Map();
+    if (S.specCache) return S.specCache;
+    const spec = new Map(), history = new Map(), conflicts = new Set(), tm = traceMachines();
     for (const e of S.ev) {
       if (e.src !== 'TRACE' || !e.text || !e.text.includes('_PARAMETERNAME')) continue;
       const rows = new Map();
       for (const m of e.text.matchAll(/"row_R(\d+)_(\w+)", 值: "([^"]*)"/g)) { let r = rows.get(m[1]); if (!r) rows.set(m[1], r = {}); r[m[2]] = m[3]; }
-      for (const [row, r] of rows) if (r.PARAMETERNAME && r.EAP_PROTOCOL_VALUE)
-        spec.set((r.EAP_PROTOCOL || '') + '|' + r.EAP_PROTOCOL_VALUE, { row, unit: r.UNIT || '', name: r.PARAMETERNAME, proto: r.EAP_PROTOCOL || '', id: r.EAP_PROTOCOL_VALUE, target: r.TARGETVALUE || '', min: r.MINVALUE || '', max: r.MAXVALUE || '', ev: e });
+      for (const [row, r] of rows) if (r.PARAMETERNAME && r.EAP_PROTOCOL_VALUE) {
+        const k=(r.EAP_PROTOCOL || '')+'|'+r.EAP_PROTOCOL_VALUE;
+        const item={ row, unit:r.UNIT||'', name:r.PARAMETERNAME, proto:r.EAP_PROTOCOL||'', id:r.EAP_PROTOCOL_VALUE, target:r.TARGETVALUE||'', min:r.MINVALUE||'', max:r.MAXVALUE||'', ev:e };
+        const eqp=tm.get(e.file) || smlEqpOf(e.file,tm), hk=eqp+'|'+k;
+        if (eqp) { let a=history.get(hk); if (!a) history.set(hk,a=[]); a.push(item); }
+        const prev=spec.get(k);
+        if (prev && ['target','min','max','name','unit'].some(f=>prev[f]!==item[f])) conflicts.add(k);
+        spec.set(k,item);
+      }
     }
-    return spec;
+    for (const k of conflicts) spec.delete(k);
+    S.specHistory=history;
+    S.specOwner=new Map(); // 規格 → 唯一的機台；兩台以上都有這個規格就記空字串
+    for (const hk of history.keys()) { const i=hk.indexOf('|'), eqp=hk.slice(0,i), k=hk.slice(i+1); S.specOwner.set(k, S.specOwner.has(k) ? '' : eqp); }
+    return (S.specCache=spec);
+  }
+  function scopedSpec(eqp, proto, id, ts) {
+    ecsSpecs();
+    // 認不出 SML 是哪一台時，只有一台機台有這個規格才拿來用，不猜
+    if (!eqp) eqp=S.specOwner.get(proto+'|'+id);
+    if (!eqp) return undefined;
+    const a=S.specHistory.get(eqp+'|'+proto+'|'+id)||[];
+    let lo=0,hi=a.length;
+    while(lo<hi){const m=(lo+hi)>>>1;if(a[m].ev.ts<=ts)lo=m+1;else hi=m;}
+    return a[lo-1];
   }
   function specJudge(sp, val) {
-    if (!sp) return null;
+    if (!sp || val == null || String(val).trim() === "") return null;
     if (sp.target !== '') {
       const a = smlNum(val), b = smlNum(sp.target);
       return !isNaN(a) && !isNaN(b) ? a === b : String(val).trim().toLowerCase() === sp.target.trim().toLowerCase();
@@ -614,11 +673,11 @@
 
   function buildSml() {
     const out = { ecTables: [], svChecks: [], states: [], conn: [], rejects: [], batches: [], trCnt: new Map(), clock: [] };
-    const sml = S.ev.filter(e => e.src === 'SML');
+    const sml = (S.bySrc.get('SML') || []);
     if (!sml.length) return out;
     const tm = traceMachines(), eqpCache = new Map();
     const eqpOf = e => { if (!eqpCache.has(e.file)) eqpCache.set(e.file, smlEqpOf(e.file, tm)); return eqpCache.get(e.file); };
-    const reply = (e, tag) => (S.tidIdx.get(e.tid) || []).find(x => x.src === 'SML' && x.tag === tag && x.file === e.file && x.ts >= e.ts - 1000 && x.ts - e.ts < 60000);
+    const reply = smlPair;
     const spec = ecsSpecs();
 
     // 1. 機台常數 S2F13／S2F14
@@ -626,7 +685,7 @@
       const r = reply(q, 'S2F14');
       if (!r || !r.leaves) continue;
       const rows = q.leaves.map((l, i) => {
-        const id = String(l.value), sp = spec.get('S2F13|' + id), val = r.leaves[i] ? r.leaves[i].value : '';
+        const id = String(l.value), sp = scopedSpec(eqpOf(q), 'S2F13', id, q.ts), val = r.leaves[i] ? r.leaves[i].value : '';
         return { id, name: sp ? sp.name : '', target: specTxt(sp), val, ok: specJudge(sp, val) };
       });
       out.ecTables.push({ ts: q.ts, eqp: eqpOf(q), req: q, rsp: r, rows });
@@ -659,13 +718,15 @@
       let hit = null;
       for (const [k, d] of defs) { const i = d.svids.indexOf(sp.id); if (i >= 0) { hit = { k, i, d }; break; } }
       if (!hit) { out.svChecks.push({ sp, n: 0 }); continue; }
-      let lo = Infinity, hi = -Infinity, bad = 0, n = 0, firstBad = null;
+      let lo = Infinity, hi = -Infinity, bad = 0, n = 0, skip = 0, firstBad = null;
       for (const e of trData.get(hit.k) || []) {
         const v = smlNum(e.vals && e.vals[hit.i]); if (isNaN(v)) continue;
+        const verdict=specJudge(scopedSpec(eqpOf(e),'S1F3',sp.id,e.ts),v);
+        if (verdict == null) { skip++; continue; }
         n++; lo = Math.min(lo, v); hi = Math.max(hi, v);
-        if (specJudge(sp, v) === false) { bad++; if (!firstBad) firstBad = e; }
+        if (verdict === false) { bad++; if (!firstBad) firstBad = e; }
       }
-      out.svChecks.push({ sp, n, lo, hi, bad, firstBad, trid: hit.d.trid });
+      out.svChecks.push({ sp, n, lo, hi, bad, skip, firstBad, trid: hit.d.trid });
     }
 
     // 2. 連線、Port 狀態 S1F3／S1F4
@@ -724,9 +785,33 @@
   const PKIND = { EC: '機台常數', SV: '狀態值' };
   const PIDN = { EC: 'ECID', SV: 'SVID' };
   const EAC_TXT = { 0: '成功', 1: '拒絕：有不存在的 ECID', 2: '拒絕：機台忙碌', 3: '拒絕：值超出範圍' };
-  const smlPair = (e, tag) => (S.tidIdx.get(e.tid) || []).find(x => x.src === 'SML' && x.tag === tag && x.file === e.file && x.ts >= e.ts - 1000 && x.ts - e.ts < 60000);
-  const smlReq = (e, tag) => (S.tidIdx.get(e.tid) || []).find(x => x.src === 'SML' && x.tag === tag && x.file === e.file && x.ts <= e.ts + 1000 && e.ts - x.ts < 60000);
+  // 同檔案、相反方向、時間順序；重複 TID 不跨越下一筆同類請求。
+  const smlPair = (e, tag) => {
+    if (e.tid == null) return undefined;
+    for (const x of S.tidIdx.get(e.tid) || []) {
+      if (x.src !== 'SML' || x.file !== e.file || x.id <= e.id) continue;
+      if (x.ts - e.ts >= 60000) break;
+      if (x.tag === e.tag && x.way === e.way) break;
+      if (x.tag === tag && x.way !== e.way) return x;
+    }
+  };
+  const smlReq = (e, tag) => {
+    if (e.tid == null) return undefined;
+    const a = S.tidIdx.get(e.tid) || [];
+    for (let i=a.length-1;i>=0;i--) {
+      const x=a[i]; if (x.id >= e.id || x.src !== 'SML' || x.file !== e.file) continue;
+      if (e.ts-x.ts >= 60000) break;
+      if (x.tag === tag && x.way !== e.way) return smlPair(x,e.tag) === e ? x : undefined;
+    }
+  };
   const pName = p => !p ? '' : p.name || [...p.names][0] || '';
+
+  const lotOnEqp = (L, eqp) => !eqp || (L.mach ? L.mach === eqp : L.eqps.has(eqp));
+  function lotsAt(eqp, ts) {
+    const hit = S.lots.filter(L => ts >= L.first && ts <= L.last && lotOnEqp(L, eqp));
+    const ls = hit.filter(L => !hit.some(x => x !== L && x.lot === L.lot && x.mach === L.mach && x.first > L.first)); // 同批兩站剛好接在一起，算後面那站
+    return { lots: ls.map(L => L.vkey), sure: !ls.length || (!!eqp && ls.length === 1) };
+  }
 
   function paramIndex() {
     if (S.params) return S.params;
@@ -741,23 +826,25 @@
       const kind = sp.proto === 'S2F13' ? 'EC' : sp.proto === 'S1F3' ? 'SV' : null;
       if (kind) { const p = get(kind, sp.id); p.spec = sp; p.name = sp.name; }
     }
-    const sml = S.ev.filter(e => e.src === 'SML');
+    const sml = (S.bySrc.get('SML') || []);
     const tm = sml.length ? traceMachines() : null, cache = new Map();
-    const eqpOf = e => { if (!cache.has(e.file)) cache.set(e.file, smlEqpOf(e.file, tm)); return cache.get(e.file); };
+    const eqpOf = e => { if (!cache.has(e.file)) cache.set(e.file, smlEqpOf(e.file, tm) || ceidIndex().pairMach.get(e.file) || ''); return cache.get(e.file); };
+    // SML 沒有寫批號：同一台機台、時間落在進出站期間的就是那一批；不知道 SML 是哪台、或同時有好幾批時只能算「可能」（sure=false）
     const defs = new Map(); // 機台|TRID → [{ ts, svids }]，只收機台接受的定義
     for (const q of sml) {
       if (!q.leaves) continue;
+      const at = /^S(2F13|1F3|2F15)$/.test(q.tag) ? lotsAt(eqpOf(q), q.ts) : null;
       if (q.tag === 'S2F13' || q.tag === 'S1F3') {
         const kind = q.tag === 'S2F13' ? 'EC' : 'SV', r = smlPair(q, q.tag === 'S2F13' ? 'S2F14' : 'S1F4');
         q.leaves.forEach((l, i) => {
           const p = get(kind, l.value);
           if (l.name && !/^(VID|SVID|ECID)$/i.test(l.name)) p.names.add(l.name);
           const v = r && r.leaves && r.leaves[i] ? r.leaves[i].value : null;
-          p.obs.push({ ts: r ? r.ts : q.ts, eqp: eqpOf(q), val: v, i: i + 1, n: q.leaves.length, req: q, rsp: r, ok: v == null ? null : specJudge(p.spec, v) });
+          p.obs.push({ ...at, ts: r ? r.ts : q.ts, eqp: eqpOf(q), val: v, i: i + 1, n: q.leaves.length, req: q, rsp: r, ok: v == null ? null : specJudge(scopedSpec(eqpOf(q), q.tag, l.value, q.ts), v) });
         });
       } else if (q.tag === 'S2F15') {
         const r = smlPair(q, 'S2F16'), ack = r && r.leaves && r.leaves[0] ? smlNum(r.leaves[0].value) : NaN;
-        for (let i = 0; i + 1 < q.leaves.length; i += 2) get('EC', q.leaves[i].value).writes.push({ ts: q.ts, eqp: eqpOf(q), val: q.leaves[i + 1].value, req: q, rsp: r, ack });
+        for (let i = 0; i + 1 < q.leaves.length; i += 2) get('EC', q.leaves[i].value).writes.push({ ...at, ts: q.ts, eqp: eqpOf(q), val: q.leaves[i + 1].value, req: q, rsp: r, ack });
       } else if (q.tag === 'S2F23' && q.leaves.length > 4) {
         const r = smlPair(q, 'S2F24');
         if (!r || !r.leaves || smlNum(r.leaves[0] && r.leaves[0].value) !== 0) continue;
@@ -770,16 +857,22 @@
     for (const e of sml) {
       if (e.tag !== 'S6F1' || !e.vals) continue;
       const d = defOf(e); if (!d) continue;
+      const at = lotsAt(eqpOf(e), e.ts);
       d.svids.forEach((id, i) => {
         if (i >= e.vals.length) return;
         const p = get('SV', id), v = e.vals[i], k = eqpOf(e) + '|' + e.trid + '|' + (i + 1);
         let t = p.tr.get(k);
-        if (!t) p.tr.set(k, t = { eqp: eqpOf(e), trid: e.trid, i: i + 1, n: 0, lo: Infinity, hi: -Infinity, bad: 0, firstBad: null, first: e, last: e, lastVal: v, vals: new Set() });
-        const x = smlNum(v);
-        t.n++; t.last = e; t.lastVal = v;
-        if (t.vals.size < 8) t.vals.add(String(v));
-        if (!isNaN(x)) { t.lo = Math.min(t.lo, x); t.hi = Math.max(t.hi, x); }
-        if (specJudge(p.spec, v) === false) { t.bad++; if (!t.firstBad) t.firstBad = e; }
+        const mkStat = () => ({ eqp: eqpOf(e), trid: e.trid, i: i + 1, n: 0, lo: Infinity, hi: -Infinity, bad: 0, firstBad: null, first: e, last: e, lastVal: v, vals: new Set(), sure: true });
+        if (!t) { p.tr.set(k, t = mkStat()); t.byLot = new Map(); }
+        const x = smlNum(v), ok = specJudge(scopedSpec(eqpOf(e), 'S1F3', id, e.ts), v);
+        const add = s => {
+          s.n++; s.last = e; s.lastVal = v; s.lastOk = ok;
+          if (s.vals.size < 8) s.vals.add(String(v));
+          if (!isNaN(x)) { s.lo = Math.min(s.lo, x); s.hi = Math.max(s.hi, x); }
+          if (ok === false) { s.bad++; if (!s.firstBad) s.firstBad = e; }
+        };
+        add(t);
+        for (const vk of at.lots.length ? at.lots : ['-']) { let s = t.byLot.get(vk); if (!s) t.byLot.set(vk, s = mkStat()); add(s); if (!at.sure) s.sure = false; }
       });
     }
     // 同一台機台的值和上一次不同就標出來
@@ -793,43 +886,233 @@
     return (S.params = { map, defOf, get: (kind, id) => map.get(kind + '|' + id) });
   }
 
+  // 只看一批（vkey）期間的紀錄；'-' 是不在任何批號期間的，'' 是全部
+  function paramScope(p, lot) {
+    if (!lot) return p;
+    const on = o => lot === '-' ? !o.lots.length : o.lots.includes(lot);
+    const obs = p.obs.filter(on), tr = new Map();
+    for (const [k, t] of p.tr) if (t.byLot.has(lot)) tr.set(k, t.byLot.get(lot));
+    return { ...p, obs, writes: p.writes.filter(on), tr, bad: obs.some(o => o.ok === false) || [...tr.values()].some(t => t.bad), nChg: obs.filter(o => o.chg).length };
+  }
+  const hasParam = p => p.obs.length || p.writes.length || p.tr.size;
+  const lotChip = (vk, sure) => '<button class="linkbtn mono" data-act="paramlot" data-lot="' + esc(vk) + '" title="只看這批期間的參數">' + esc(vk) + '</button>' + (sure ? '' : ' <span class="muted small">可能</span>');
+
   // 一個參數最近一次查到的值
   function paramLast(p) {
     const o = [...p.obs].reverse().find(x => x.val != null);
     let t = null; for (const x of p.tr.values()) if (!t || x.last.ts > t.last.ts) t = x;
     if (o && (!t || o.ts >= t.last.ts)) return { val: o.val, ts: o.ts, ok: o.ok };
-    return t ? { val: t.lastVal, ts: t.last.ts, ok: specJudge(p.spec, t.lastVal) } : null;
+    return t ? { val: t.lastVal, ts: t.last.ts, ok: t.lastOk } : null;
   }
   const okBadge = ok => ok === true ? flowBadge('ok', '符合') : ok === false ? flowBadge('missing', '不符') : '<span class="muted">—</span>';
   const pBtn = (p, label) => '<button class="linkbtn" data-act="param" data-key="' + esc(p.key) + '">' + label + '</button>';
 
+  const pvTabs = () => '<div class="seg" style="margin-bottom:10px">' + [['param', '參數（ECID／SVID）'], ['ceid', '機台事件（CEID）']].map(([k, v]) =>
+    '<button class="btn small' + (S.paramView.mode === k ? ' on' : '') + '" data-act="pmode" data-mode="' + k + '">' + v + '</button>').join('') + '</div>';
+  function pvLotSelect(withData) {
+    const lot = S.paramView.lot;
+    const opt = L => '<option value="' + esc(L.vkey) + '"' + (L.vkey === lot ? ' selected' : '') + '>' + esc(L.vkey + '　' + [...L.eqps].join('/') + '　' + fmt(L.first, false).slice(0, -3) + '～' + fmt(L.last, false).slice(-8, -3)) + '</option>';
+    const byT = S.lots.slice().sort((a, b) => a.first - b.first), noData = byT.filter(L => !withData.has(L.vkey));
+    return '<label>批號 <select id="paramLot"><option value="">全部</option>' + byT.filter(L => withData.has(L.vkey)).map(opt).join('') +
+      (withData.has('-') || lot === '-' ? '<option value="-"' + (lot === '-' ? ' selected' : '') + '>不在任何批號期間</option>' : '') + (noData.length ? '<optgroup label="期間內沒有紀錄">' + noData.map(opt).join('') + '</optgroup>' : '') + '</select></label>';
+  }
+
   function viewParams() {
+    if (S.paramView.mode === 'ceid') return viewCeidLots();
     const PI = paramIndex(), q = S.paramView.q.trim().toLowerCase();
-    const all = [...PI.map.values()].filter(p => p.spec || p.obs.length || p.writes.length || p.tr.size);
+    const withData = new Set(); for (const p of PI.map.values()) { for (const o of p.obs.concat(p.writes)) for (const k of o.lots.length ? o.lots : ['-']) withData.add(k); for (const t of p.tr.values()) for (const k of t.byLot.keys()) withData.add(k); }
+    const lot = S.paramView.lot, V = lot && S.lots.find(L => L.vkey === lot);
+    const all = [...PI.map.values()].map(p => paramScope(p, lot)).filter(p => (!lot && p.spec) || hasParam(p));
+    const unsure = lot && all.some(p => p.obs.concat(p.writes).some(o => !o.sure) || [...p.tr.values()].some(t => !t.sure));
+    const lotSel = pvLotSelect(withData);
+    const lotNote = !lot ? '' : '<p class="small">' + (V ? '只列 <b>' + esc(V.vkey) + '</b> 期間（' + esc([...V.eqps].join('/')) + '，' + fmt(V.first, false) + ' ～ ' + fmt(V.last, false) + '）查到的值。' : '只列不在任何批號進出站期間的紀錄，例如定時的狀態查詢。') +
+      (unsure ? '<br><b>有標「可能」的不一定是這批的</b>：SML 看不出是哪台機台，或同一時間這台有好幾批。' : '') + '</p>';
     const hit = p => !q || p.id === q || p.id.includes(q) || pName(p).toLowerCase().includes(q) || [...p.names].some(n => n.toLowerCase().includes(q));
     const list = all.filter(hit).sort((a, b) => (b.bad - a.bad) || (!!b.spec - !!a.spec) || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0) || (+a.id - +b.id) || (a.id < b.id ? -1 : 1));
     const sel = S.paramView.sel && PI.map.get(S.paramView.sel);
     const rows = list.slice(0, 300).map(p => {
       const L = paramLast(p), cnt = p.obs.length + [...p.tr.values()].reduce((s, t) => s + t.n, 0);
-      return '<tr class="click' + (p.bad ? ' hl' : '') + (sel === p ? ' sel' : '') + '" data-act="param" data-key="' + esc(p.key) + '"><td>' + PKIND[p.kind] + '</td><td class="mono num">' + esc(p.id) + '</td>' +
+      return '<tr class="click' + (p.bad ? ' hl' : '') + (sel && sel.key === p.key ? ' sel' : '') + '" data-act="param" data-key="' + esc(p.key) + '"><td>' + PKIND[p.kind] + '</td><td class="mono num">' + esc(p.id) + '</td>' +
         '<td class="mono">' + esc(pName(p) || '（沒有名稱）') + '</td><td class="mono">' + esc(p.spec ? specTxt(p.spec) : '—') + '</td>' +
         '<td class="mono">' + (L ? esc(L.val) : '<span class="muted">沒查到</span>') + '</td><td>' + (L ? okBadge(p.bad ? false : L.ok) : '') + (p.nChg ? ' <span class="muted small">變過 ' + p.nChg + ' 次</span>' : '') + (p.writes.length ? ' <span class="muted small">EAP 寫入 ' + p.writes.length + ' 次</span>' : '') + '</td>' +
         '<td class="num">' + num(cnt) + '</td></tr>';
     }).join('');
     const nSpec = all.filter(p => p.spec).length, nBad = all.filter(p => p.bad).length;
-    return (sel ? paramDetail(sel) : '') +
-      '<div class="card"><h2>參數查詢</h2><p class="desc">輸入參數名稱或 ECID／SVID 編號，查它的規格和每一次查到的值。參數名稱和編號的對應來自 Trace ECS_COMPARE 劇本的規格（共 ' + nSpec + ' 項），值來自 SML：' +
-      'S2F13／S2F14（機台常數）、S1F3／S1F4（狀態值）、S6F1（製程數值）。SML 的回覆不會寫編號，是照請求的順序對回去的。一次載入多天的 log，就能看出值是哪一天變的。</p>' +
-      '<div class="filters"><input type="search" id="paramQ" placeholder="例如 InitControlState、humidity、85…" value="' + esc(S.paramView.q) + '"></div>' +
+    return (sel ? paramDetail(sel, lot) : '') +
+      '<div class="card"><h2>參數查詢</h2>' + pvTabs() + '<p class="desc">輸入參數名稱或 ECID／SVID 編號，查它的規格和每一次查到的值。參數名稱和編號的對應來自 Trace ECS_COMPARE 劇本的規格（共 ' + nSpec + ' 項），值來自 SML：' +
+      'S2F13／S2F14（機台常數）、S1F3／S1F4（狀態值）、S6F1（製程數值）。SML 的回覆不會寫編號，是照請求的順序對回去的。一次載入多天的 log，就能看出值是哪一天變的。SML 沒有寫批號，是用同一台機台、時間落在進出站期間對到批號的。</p>' +
+      '<div class="filters"><input type="search" id="paramQ" placeholder="例如 InitControlState、humidity、85…" value="' + esc(S.paramView.q) + '">' + lotSel + '</div>' + lotNote +
       (all.length ? '<p class="small">' + (q ? '找到 ' + list.length + ' 項' : '共 ' + all.length + ' 項') + (nBad ? '，<b>' + nBad + ' 項和規格不符</b>（排在最前面）' : '') + (list.length > 300 ? '，只列前 300 項' : '') + '。點一列看詳細。</p>' +
         '<div class="tbl-wrap"><table><thead><tr><th>類型</th><th class="num">編號</th><th>參數</th><th>系統標準值</th><th>最近一次的值</th><th>結果</th><th class="num">查到次數</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+        : lot ? '<div class="empty">這批期間沒有參數紀錄（這段時間沒有 SML，或 EAP 沒有查）</div>'
         : '<div class="empty">沒有參數資料（需要 Trace 的 ECS_COMPARE 規格，或 SML 的 S2F13／S1F3／S6F1）</div>') + '</div>';
   }
 
-  function paramDetail(p) {
+  /* ================= 機台事件（CEID） =================
+     每台機台的 CEID 編號、意思、報告內容都不一樣，所以一律依「機台＋CEID」整理。
+     Trace PrimaryIn：先寫「S6F11 (TID:n) 開始執行處理程序」，再寫「CEID:x 對應的邏輯元件:"…"」或「沒有對應的邏輯元件」→ 知道 EAP 有沒有處理、執行哪些劇本
+     SML S6F11：同一個 TID 的原始報告 → 知道機台送了什麼值。兩邊用 TID＋CEID 合成同一次 */
+  function ceidIndex() {
+    if (S.ceidx) return S.ceidx;
+    const tm = traceMachines(), occ = [], usedSml = new Set(), pairCnt = new Map();
+    const runsOfPrim = new Map();
+    for (const r of S.runs) if (r.prim && r.prim.ev) { const a = runsOfPrim.get(r.prim.ev.id); if (a) a.push(r); else runsOfPrim.set(r.prim.ev.id, [r]); }
+    const byFile = new Map();
+    for (const e of S.bySrc.get('TRACE') || []) if (e.tagRaw === 'PrimaryIn') { let a = byFile.get(e.file); if (!a) byFile.set(e.file, a = []); a.push(e); }
+    for (const [file, list] of byFile) {
+      list.sort((a, b) => a.line - b.line);
+      const eqp = tm.get(file) || ''; let prim = null;
+      for (const e of list) {
+        let m = e.text.match(/(S\d+F\d+) \(TID:(\d+)\) 開始執行處理程序/);
+        if (m) { prim = m[1] === 'S6F11' ? { ev: e, tid: +m[2] } : null; continue; }
+        m = e.text.match(/CEID:(\w+) (?:對應的邏輯元件:\s*"([^"]+)"|沒有對應的邏輯元件)/); if (!m) continue;
+        const sml = prim ? (S.tidIdx.get(prim.tid) || []).find(x => x.src === 'SML' && x.tag === 'S6F11' && String(x.ceid) === m[1] && Math.abs(x.ts - e.ts) < 10000 && !usedSml.has(x.id)) : null;
+        if (sml) { usedSml.add(sml.id); let c = pairCnt.get(sml.file); if (!c) pairCnt.set(sml.file, c = new Map()); c.set(eqp, (c.get(eqp) || 0) + 1); }
+        occ.push({ ts: sml ? sml.ts : e.ts, eqp, ceid: m[1], logic: m[2] || '', seenTrace: true, trace: e, sml: sml || null, runs: prim ? runsOfPrim.get(prim.ev.id) || [] : [] });
+        prim = null;
+      }
+    }
+    // SML 檔是哪台：和哪台 Trace 的 TID 對得起來（5 筆以上、只對到一台）就是哪台
+    const pairMach = new Map();
+    for (const [file, c] of pairCnt) if (c.size === 1 && [...c.values()][0] >= 5 && [...c.keys()][0]) pairMach.set(file, [...c.keys()][0]);
+    const mc = new Map(), machOf = e => { if (!mc.has(e.file)) mc.set(e.file, smlEqpOf(e.file, tm) || pairMach.get(e.file) || ''); return mc.get(e.file); };
+    for (const e of S.byTag.get('SML|S6F11') || []) if (e.ceid && !usedSml.has(e.id)) occ.push({ ts: e.ts, eqp: machOf(e), ceid: String(e.ceid), logic: '', seenTrace: false, trace: null, sml: e, runs: [] });
+    occ.sort((a, b) => a.ts - b.ts || (a.sml && b.sml ? a.sml.line - b.sml.line : 0));
+    // 報告定義（S2F33：RPTID → VID），log 裡有才有
+    const rptDef = new Map();
+    for (const e of S.byTag.get('SML|S2F33') || []) for (const r of smlReports(e.text)) if (r.vals.length) { const k = machOf(e) + '|' + r.id; let a = rptDef.get(k); if (!a) rptDef.set(k, a = []); a.push({ ts: e.ts, vids: r.vals.map(v => v.value) }); }
+    const defs = new Map();
+    for (const o of occ) {
+      o.reports = o.sml ? smlReports(o.sml.text) : [];
+      for (const r of o.reports) { const a = rptDef.get(o.eqp + '|' + r.id); const d = a && a.filter(x => x.ts <= o.ts).pop(); if (d && d.vids.length === r.vals.length) r.vids = d.vids; }
+      o.key = o.eqp + '|' + o.ceid;
+      let d = defs.get(o.key); if (!d) defs.set(o.key, d = { key: o.key, eqp: o.eqp, ceid: o.ceid, logic: '', seenTrace: false, occ: [], scen: new Map(), rpts: new Set(), nSml: 0, nTrace: 0 });
+      d.occ.push(o); if (o.logic) d.logic = o.logic; if (o.seenTrace) { d.seenTrace = true; d.nTrace++; } if (o.sml) d.nSml++;
+      for (const n of new Set(o.runs.map(r => r.name))) d.scen.set(n, (d.scen.get(n) || 0) + 1);
+      for (const r of o.reports) d.rpts.add(r.id);
+    }
+    for (const d of defs.values()) {
+      // 字典檔的名稱如果註明機台（E0194467），只用在那幾台；EAP 對這台的元件名稱和字典檔說的不是同一件事時，以元件名稱為準
+      const x = (DICT.ceid || {})[d.ceid], tags = x && x.name ? x.name.match(/E\d{7}/g) : null, auto = d.logic.replace(/^LG_/, '').replace(/_?\d[\d_]*$/, '');
+      const cl = ceidCat(d.logic), cx = x && x.name ? ceidCat2(x.name) : '';
+      const use = x && x.name && (tags ? tags.includes(d.eqp) : !(cl && cx && cl !== cx));
+      d.name = use ? x.name.replace(/[（，]?(?:E\d{7}[、]?)+）?$/, m => m.startsWith('，') ? '）' : '') : cl || auto;
+      d.nameSrc = use ? (x.source === 'guess' ? '字典檔（推測）' : '字典檔') : d.name ? 'Trace 元件名稱' : '';
+      d.note = use ? x.note || '' : '';
+      d.cat = cl || (use ? cx : '');
+    }
+    // 對批號：報告裡有批號 → 盒子放上到進站之間 → 報告裡有盒號 → 時間落在進出站期間
+    const dist = (L, ts) => ts < L.first ? L.first - ts : ts > L.last ? ts - L.last : 0;
+    const boxLots = new Map(); for (const L of S.lots) for (const c of L.cassettes) { let a = boxLots.get(c); if (!a) boxLots.set(c, a = []); a.push(L); }
+    const near = (ls, o, max) => (ls || []).filter(L => lotOnEqp(L, o.eqp) && dist(L, o.ts) <= max).sort((a, b) => dist(a, o.ts) - dist(b, o.ts) || b.first - a.first)[0];
+    const pre = []; // 盒子放上（到站）之後 2 分鐘內開始的批號：這段期間的事件算那一批
+    for (const L of S.lots) {
+      if (!L.mach) continue;
+      const a = occ.filter(o => o.eqp === L.mach && defs.get(o.key).cat === '盒子到站' && o.ts <= L.first && L.first - o.ts <= 2 * MIN).pop();
+      if (a) pre.push({ L, from: a.ts });
+    }
+    for (const o of occ) {
+      const strs = o.reports.flatMap(r => r.vals).filter(v => v.type === 'A' && v.value.trim()).map(v => v.value.trim());
+      o.boxes = strs.filter(s => boxLots.has(s));
+      let L = null;
+      for (const s of strs) for (const k of [s, s.replace(/\.\d+$/, ''), ...s.split(/[-_\s]/)]) if (!L && k && S.lotsById.has(k)) L = near(S.lotsById.get(k), o, 30 * MIN);
+      if (L) { o.lots = [L.vkey]; o.sure = true; o.how = '報告帶批號'; continue; }
+      const p = pre.find(p => p.L.mach === o.eqp && o.ts >= p.from && o.ts < p.L.first && (!o.boxes.length || o.boxes.some(b => p.L.cassettes.has(b))));
+      if (p) { o.lots = [p.L.vkey]; o.sure = true; o.how = '盒子放上後進站'; continue; }
+      for (const b of o.boxes) L = L || near(boxLots.get(b), o, 10 * MIN);
+      if (L) { o.lots = [L.vkey]; o.sure = true; o.how = '報告帶盒號'; continue; }
+      Object.assign(o, lotsAt(o.eqp, o.ts)); o.how = o.lots.length ? '時間在進出站期間' : '';
+    }
+    return (S.ceidx = { occ, defs, pairMach });
+  }
+  // S6F11、S2F33 的巢狀結構：L[a] 裡每一組是 <RPTID> + <L 值…>
+  function smlReports(text) {
+    const out = []; let depth = 0;
+    for (const l of text.split('\n')) {
+      if (/^\s*<L\b/.test(l)) { if (!/>\s*(?:\/\*.*)?$/.test(l)) depth++; continue; }
+      if (/^\s*>/.test(l)) { depth--; continue; }
+      const m = l.match(P.SML_LEAF); if (!m) continue;
+      const q = m[3].trim().match(/^'(.*)'$/), v = { type: m[1], value: m[1] === 'A' && q ? q[1] : m[3].trim() };
+      if (depth === 3) out.push({ id: v.value, vals: [] }); else if (depth > 3 && out.length) out[out.length - 1].vals.push(v);
+    }
+    return out;
+  }
+  const ceidCat2 = name => /放上|到站/.test(name) ? '盒子到站' : /移走/.test(name) ? '盒子移走' : /讀到盒號/.test(name) ? '讀盒號' : /鬆開/.test(name) ? '鬆開盒子' : /夾住/.test(name) ? '夾住盒子' : /可以上料/.test(name) ? '可以上貨' : /可以卸盒/.test(name) ? '可以下貨' :
+    /作業開始/.test(name) ? '作業開始' : /作業結束/.test(name) ? '作業結束' : /片數/.test(name) ? '片數' : '';
+
+  function viewCeidLots() {
+    const X = ceidIndex(), v = S.paramView, lot = v.lot, V = lot && S.lots.find(L => L.vkey === lot), q = v.q.trim().toLowerCase();
+    const withData = new Set(X.occ.flatMap(o => o.lots.length ? o.lots : ['-']));
+    const eqps = [...new Set(X.occ.map(o => o.eqp))].sort((a, b) => !a - !b || (a < b ? -1 : 1)), eqp = eqps.includes(v.eqp) ? v.eqp : '';
+    const eqpTxt = k => k || '機台不明（只有 SML）';
+    const scenTxt = o => [...new Set(o.runs.map(r => r.name))].join('、');
+    const inLot = o => !lot || (lot === '-' ? !o.lots.length : o.lots.includes(lot));
+    const hit = o => { const d = X.defs.get(o.key); return (!eqp || o.eqp === eqp) && (!v.handled || d.logic) && (!q || o.ceid.includes(q) || (d.name + ' ' + d.logic + ' ' + d.cat + ' ' + scenTxt(o) + ' ' + o.reports.flatMap(r => r.vals).map(x => x.value).join(' ')).toLowerCase().includes(q)); };
+    const occ = X.occ.filter(o => inLot(o) && hit(o)), multi = new Set(occ.map(o => o.eqp)).size > 1;
+    const PI = paramIndex();
+    const valTxt = (x, vid) => {
+      const p = vid != null ? PI.get('SV', vid) : null, nm = p ? pName(p) : '', s = x.value.trim();
+      const tag = vid != null ? 'VID ' + vid + (nm ? ' ' + nm : '') + '=' : x.type !== 'A' || !s ? '' : S.lotsById.has(s) ? '批號 ' : X.boxSet.has(s) ? '盒號 ' : S.lotsById.has(s.replace(/\.\d+$/, '')) ? '片 ' : '';
+      return (tag ? '<span class="muted">' + esc(tag) + '</span>' : '') + (s ? esc(s) : '<span class="muted">（空）</span>');
+    };
+    if (!X.boxSet) X.boxSet = new Set(S.lots.flatMap(L => [...L.cassettes]));
+    const rptTxt = o => !o.sml ? '<span class="muted">沒有 SML，看不到內容</span>' : o.reports.map(r => '<span class="muted">RPT ' + esc(r.id) + '：</span>' + r.vals.map((x, i) => valTxt(x, r.vids ? r.vids[i] : null)).join('，')).join('<br>') || '<span class="muted">（沒有帶值）</span>';
+    const eapTxt = o => { const d = X.defs.get(o.key); return o.logic ? '<span class="mono">' + esc(o.logic) + '</span>' + (o.runs.length ? '<br><span class="small">→ ' + [...new Map(o.runs.map(r => [r.name, r])).values()].map(r => '<button class="linkbtn mono" data-act="runopen" data-run="' + r.id + '">' + esc(r.name) + '</button>').join('、') + '</span>' : '') :
+      o.seenTrace ? '<span class="muted">沒有處理</span>' : '<span class="muted">沒有 Trace' + (d.logic ? '（同機台其他次：' + esc(d.logic) + '）' : '') + '</span>'; };
+    const raw = o => (o.sml ? '<button class="linkbtn small" data-act="ctx" data-id="' + o.sml.id + '">看 SML</button> ' : '') + (o.trace ? '<button class="linkbtn small" data-act="ctx" data-id="' + o.trace.id + '">看 Trace</button>' : '');
+    const nameTxt = d => d.name ? esc(d.name) + (/推測/.test(d.nameSrc) ? ' <span class="muted small">推測</span>' : '') : '<span class="muted">（名稱不明）</span>';
+    const occTable = (list, showName) => {
+      const max = 500, show = list.slice(0, max);
+      return (list.length > max ? '<p class="muted small">共 ' + num(list.length) + ' 次，只列前 ' + max + ' 次，請用批號、機台或搜尋縮小範圍。</p>' : '') +
+        '<div class="tbl-wrap"><table><thead><tr><th>時間</th>' + (showName && multi ? '<th>機台</th>' : '') + (showName ? '<th class="num">CEID</th><th>名稱</th>' : '') + '<th>報告內容（SML）</th><th>EAP 處理（Trace）</th>' + (lot ? '' : '<th>批號</th>') + '<th>怎麼對到批號</th><th>原始紀錄</th></tr></thead><tbody>' +
+        show.map(o => { const d = X.defs.get(o.key); return '<tr><td class="time nowrap">' + fmt(o.ts, false) + '</td>' + (showName && multi ? '<td class="mono">' + esc(o.eqp || '—') + '</td>' : '') +
+          (showName ? '<td class="num"><button class="linkbtn mono" data-act="ceidsel" data-key="' + esc(o.key) + '">' + esc(o.ceid) + '</button></td><td>' + nameTxt(d) + '</td>' : '') +
+          '<td class="small wrap">' + rptTxt(o) + '</td><td class="small">' + eapTxt(o) + '</td>' + (lot ? '' : '<td>' + (o.lots.length ? o.lots.map(k => lotChip(k, o.sure)).join('<br>') : '<span class="muted">—</span>') + '</td>') +
+          '<td class="small muted">' + esc(o.how) + (lot && !o.sure ? '（可能）' : '') + '</td><td class="nowrap">' + raw(o) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+    };
+    // 詳細：一台機台的一個 CEID
+    let detail = '';
+    const D = v.ceid && X.defs.get(v.ceid);
+    if (D) {
+      const list = D.occ.filter(inLot), m = new Map();
+      for (const o of D.occ) for (const k of o.lots) { let r = m.get(k); if (!r) m.set(k, r = { n: 0, a: o.ts, b: o.ts, sure: true }); r.n++; r.b = o.ts; if (!o.sure) r.sure = false; }
+      const ls = S.lots.filter(L => m.has(L.vkey)).sort((a, b) => a.first - b.first), none = D.occ.filter(o => !o.lots.length).length;
+      detail = '<div class="card" id="paramDetail"><h2><span class="mono">' + esc(eqpTxt(D.eqp)) + '</span> CEID ' + esc(D.ceid) + '　' + nameTxt(D) + ' <button class="linkbtn small" data-act="ceidsel" data-key="">關閉</button></h2>' +
+        '<p>' + (D.logic ? 'EAP 用邏輯元件 <b class="mono">' + esc(D.logic) + '</b> 處理' + (D.scen.size ? '，執行劇本 ' + [...D.scen].map(([n, c]) => '<b class="mono">' + esc(n) + '</b>（' + c + ' 次）').join('、') : '，沒有呼叫其他劇本') + '。' :
+          D.seenTrace ? '這台的 EAP <b>沒有設定</b>這個 CEID 要做什麼，收到後略過。' : '這段 log 沒有這台的 Trace，不知道 EAP 怎麼處理。') +
+        (D.nameSrc ? '<br><span class="muted small">名稱來源：' + esc(D.nameSrc) + (D.note ? '。' + esc(D.note) : '') + '</span>' : '') + '</p>' +
+        (lot ? '<p>' + (lot === '-' ? '只看不在任何批號期間的' : '只看批號 <b>' + esc(lot) + '</b> 的') + '。 <button class="linkbtn small" data-act="paramlot" data-lot="">看全部批號</button></p>' :
+          ls.length ? '<h3>各批比較</h3><div class="tbl-wrap"><table><thead><tr><th>批號</th><th class="num">次數</th><th>第一次</th><th>最後一次</th></tr></thead><tbody>' + ls.slice(-60).map(L => { const r = m.get(L.vkey); return '<tr><td>' + lotChip(L.vkey, r.sure) + '</td><td class="num">' + r.n + '</td><td class="time">' + fmt(r.a, false) + '</td><td class="time">' + fmt(r.b, false) + '</td></tr>'; }).join('') +
+            (none ? '<tr><td class="muted">不在任何批號期間</td><td class="num">' + none + '</td><td></td><td></td></tr>' : '') + '</tbody></table></div>' : '') +
+        '<h3>每一次</h3>' + (list.length ? occTable(list, false) : '<p class="muted">這批沒有這個事件。</p>') + '</div>';
+    }
+    // 整理表：依機台
+    const cnt = new Map(); for (const o of occ) { let c = cnt.get(o.key); if (!c) cnt.set(o.key, c = { n: 0, lots: new Set(), first: o }); c.n++; o.lots.forEach(k => c.lots.add(k)); }
+    const sumTbl = eqps.filter(k => occ.some(o => o.eqp === k)).map(k => {
+      const ds = [...cnt.keys()].map(x => X.defs.get(x)).filter(d => d.eqp === k).sort((a, b) => !a.logic - !b.logic || (+a.ceid) - (+b.ceid));
+      return '<details class="ceid-eqp" open><summary><b class="mono">' + esc(eqpTxt(k)) + '</b>　' + ds.length + ' 個 CEID，EAP 有處理 ' + ds.filter(d => d.logic).length + ' 個</summary>' +
+        '<div class="tbl-wrap"><table><thead><tr><th class="num">CEID</th><th>名稱</th><th>EAP 邏輯元件（Trace）</th><th>收到後執行的劇本</th><th>報告（SML）</th><th class="num">次數</th>' + (lot ? '' : '<th class="num">出現在幾批</th>') + '<th>第一次</th></tr></thead><tbody>' +
+        ds.map(d => { const c = cnt.get(d.key); return '<tr class="click' + (D === d ? ' sel' : '') + '" data-act="ceidsel" data-key="' + esc(d.key) + '"><td class="mono num">' + esc(d.ceid) + '</td><td>' + nameTxt(d) + '</td><td class="mono">' + (d.logic ? esc(d.logic) : '<span class="muted">' + (d.seenTrace ? '沒有處理' : '沒有 Trace') + '</span>') + '</td>' +
+          '<td class="mono small">' + esc([...d.scen.keys()].join('、') || '—') + '</td><td class="small">' + (d.rpts.size ? 'RPT ' + esc([...d.rpts].join('、')) : '<span class="muted">—</span>') + '</td><td class="num">' + num(c.n) + '</td>' + (lot ? '' : '<td class="num">' + (c.lots.size || '—') + '</td>') + '<td class="time nowrap">' + fmt(c.first.ts, false) + '</td></tr>'; }).join('') + '</tbody></table></div></details>';
+    }).join('');
+    const note = !lot ? '' : '<p class="small">' + (V ? '只列 <b>' + esc(V.vkey) + '</b>（' + esc([...V.eqps].join('/')) + '，' + fmt(V.first, false) + ' ～ ' + fmt(V.last, false) + '）的事件，盒子放上到進站之間的也算。' : '只列不屬於任何批號的事件。') +
+      (occ.some(o => !o.sure) ? '<br><b>有標「可能」的不一定是這批的</b>：SML 看不出是哪台機台，或同一時間這台有好幾批。' : '') + '</p>';
+    return detail + '<div class="card"><h2>機台事件（CEID）</h2>' + pvTabs() + '<p class="desc">自動整理 Trace 和 SML 裡的 CEID。同一個編號在不同機台意思不一樣，所以依機台分開列。Trace 看得到 EAP 有沒有處理、執行什麼劇本；SML 看得到機台報告帶的值；兩邊用 TID 對成同一次。選批號會照時間列出那批的所有事件。</p>' +
+      '<div class="filters"><input type="search" id="paramQ" placeholder="例如 4502、盒子放上、盒號…" value="' + esc(v.q) + '">' + pvLotSelect(withData) +
+      (eqps.length > 1 ? '<label>機台 <select id="ceidEqp"><option value="">全部</option>' + eqps.filter(Boolean).map(k => '<option' + (k === eqp ? ' selected' : '') + '>' + esc(k) + '</option>').join('') + '</select></label>' : '') +
+      '<label><input type="checkbox" id="ceidHandled"' + (v.handled ? ' checked' : '') + '> 只看 EAP 有處理的</label></div>' + note +
+      (!X.occ.length ? '<div class="empty">沒有 CEID 紀錄（需要 Trace，或 SML 的 S6F11）</div>' : !occ.length ? '<div class="empty">沒有符合的 CEID</div>' :
+        '<p class="small">共 ' + num(occ.length) + ' 次事件，' + cnt.size + ' 種。' + (lot ? '' : '點一列看每一次和各批比較。') + '</p>' +
+        (lot ? '<h3>依時間</h3>' + occTable(occ, true) + '<h3>整理</h3>' : '') + sumTbl) + '</div>';
+  }
+
+  function paramDetail(full, lot) {
+    const p = paramScope(full, lot), span = !lot ? '這段 log 裡' : lot === '-' ? '不在批號期間的時候' : '這批期間';
     const sp = p.spec, hm = t => fmt(t, false);
     const ctx = (e, t) => e ? '<button class="linkbtn small" data-act="ctx" data-id="' + e.id + '">' + t + '</button>' : '';
     const parts = ['<div class="card" id="paramDetail"><h2>' + esc(pName(p) || '（沒有名稱）') + ' <span class="muted">' + PKIND[p.kind] + ' ' + PIDN[p.kind] + ' ' + esc(p.id) + '</span> <button class="linkbtn small" data-act="param" data-key="">關閉</button></h2>'];
+    if (lot) parts.push('<p>' + (lot === '-' ? '只看不在任何批號期間的紀錄' : '只看批號 <b>' + esc(lot) + '</b> 期間的紀錄') + '。 <button class="linkbtn small" data-act="paramlot" data-lot="">看全部批號</button></p>');
+    else parts.push(paramByLot(full));
     // 規格
     if (sp) parts.push('<p>Trace ECS_COMPARE 規格第 <b>R' + esc(sp.row) + '</b> 列：用 <b>' + esc(sp.proto) + '</b> 查 ' + PIDN[p.kind] + ' ' + esc(p.id) + '，' +
       (sp.target !== '' ? '系統標準值 <b>' + esc(sp.target) + '</b>' : sp.min !== '' || sp.max !== '' ? '範圍 <b>' + esc(specTxt(sp)) + '</b>' : '沒有標準值') + (sp.unit ? '（單位 ' + esc(sp.unit) + '）' : '') + '。 ' + ctx(sp.ev, '看規格原文') + '</p>');
@@ -838,17 +1121,17 @@
     if (p.obs.length) {
       const got = p.obs.filter(o => o.val != null), vals = [...new Set(got.map(o => String(o.val)))];
       const bad = got.filter(o => o.ok === false).length;
-      let sum = '共查了 ' + p.obs.length + ' 次';
+      let sum = (lot ? span : '共') + '查了 ' + p.obs.length + ' 次';
       if (got.length < p.obs.length) sum += '（' + (p.obs.length - got.length) + ' 次機台沒有回覆）';
-      sum += vals.length === 1 ? '，機台每次都回 <b>' + esc(vals[0]) + '</b>' : vals.length ? '，值變過 <b>' + p.nChg + '</b> 次（出現過 ' + vals.map(esc).join('、') + '）' : '';
+      sum += vals.length === 1 ? '，機台每次都回 <b>' + esc(vals[0]) + '</b>' + (lot && p.nChg ? '，和前一次查到的不同' : '') : vals.length ? '，值變過 <b>' + p.nChg + '</b> 次（出現過 ' + vals.map(esc).join('、') + '）' : '';
       if (sp) sum += bad ? '，<b>' + bad + ' 次和規格不符</b>' : got.length ? '，都符合規格' : '';
       const req = p.kind === 'EC' ? ['S2F13', 'S2F14'] : ['S1F3', 'S1F4'];
       const long = p.obs.length > 40;
       const show = long ? p.obs.filter((o, i) => i === 0 || i === p.obs.length - 1 || o.chg || o.ok === false).slice(0, 80) : p.obs;
-      parts.push('<h3>每一次查詢（' + req.join('／') + '）</h3><p>' + sum + '。' + (vals.length === 1 && got.length > 1 ? '這段 log 裡沒有人改過這個值。' : '') + '</p>' +
+      parts.push('<h3>每一次查詢（' + req.join('／') + '）</h3><p>' + sum + '。' + (vals.length === 1 && got.length > 1 ? span + '這個值沒有變過。' : '') + '</p>' +
         (long ? '<p class="muted small">查詢次數太多，只列第一次、最後一次、值有變和不符的。</p>' : '') +
-        '<div class="tbl-wrap"><table><thead><tr><th>時間</th><th>機台</th><th>怎麼對到的</th><th>機台回的值</th><th>結果</th><th>原始 SML</th></tr></thead><tbody>' +
-        show.map(o => '<tr' + (o.ok === false ? ' class="hl"' : '') + '><td class="time">' + hm(o.ts) + '</td><td class="mono">' + esc(o.eqp || '—') + '</td>' +
+        '<div class="tbl-wrap"><table><thead><tr><th>時間</th><th>機台</th><th>批號</th><th>怎麼對到的</th><th>機台回的值</th><th>結果</th><th>原始 SML</th></tr></thead><tbody>' +
+        show.map(o => '<tr' + (o.ok === false ? ' class="hl"' : '') + '><td class="time">' + hm(o.ts) + '</td><td class="mono">' + esc(o.eqp || '—') + '</td><td>' + (o.lots.length ? o.lots.map(k => lotChip(k, o.sure)).join('<br>') : '<span class="muted">—</span>') + '</td>' +
           '<td class="small">' + req[0] + ' 第 ' + o.i + ' 項（共 ' + o.n + ' 項）→ ' + req[1] + ' 第 ' + o.i + ' 項</td>' +
           '<td class="mono">' + (o.val == null ? '<span class="muted">沒有回覆</span>' : '<b>' + esc(o.val) + '</b>') + (o.chg ? ' <span class="badge-chg">變了</span>' : '') + '</td><td>' + okBadge(o.ok) + '</td>' +
           '<td class="nowrap">' + ctx(o.req, '看 ' + req[0]) + ' ' + ctx(o.rsp, '看 ' + req[1]) + '</td></tr>').join('') + '</tbody></table></div>');
@@ -862,13 +1145,32 @@
           '<td>' + (sp ? (t.bad ? flowBadge('missing', t.bad + ' 筆超出') + ' ' + ctx(t.firstBad, '第一筆') : flowBadge('ok', '都在範圍內')) : '<span class="muted">—</span>') + '</td>' +
           '<td class="nowrap">' + ctx(t.first, '第一筆') + ' ' + ctx(t.last, '最後一筆') + '</td></tr>').join('') + '</tbody></table></div>');
     }
-    if (!p.obs.length && !p.tr.size) parts.push('<p class="muted">這段 log 裡沒有查到這個值' + (p.kind === 'SV' ? '（沒有用 S1F3 查，也不在機台接受的製程數值收集定義裡）' : '（EAP 沒有用 S2F13 問）') + '。</p>');
+    if (!p.obs.length && !p.tr.size) parts.push('<p class="muted">' + span + '沒有查到這個值' + (lot ? '' : p.kind === 'SV' ? '（沒有用 S1F3 查，也不在機台接受的製程數值收集定義裡）' : '（EAP 沒有用 S2F13 問）') + '。</p>');
     // 寫入
     if (p.kind === 'EC') parts.push(p.writes.length ? '<h3>EAP 寫入（S2F15）</h3><ul class="flow-notes">' + p.writes.map(w => '<li>' + hm(w.ts) + ' ' + esc(w.eqp || '') + ' EAP 要把值改成 <b>' + esc(w.val) + '</b>，機台回 ' +
       (isNaN(w.ack) ? '<span class="muted">（沒有回覆）</span>' : esc(EAC_TXT[w.ack] || '代碼 ' + w.ack)) + ' ' + ctx(w.req, '看 S2F15') + ' ' + ctx(w.rsp, '看 S2F16') + '</li>').join('') + '</ul>'
-      : '<p class="muted small">這段 log 裡 EAP 沒有用 S2F15 改過這個值。如果值變了又找不到寫入紀錄，可能是有人在機台面板上改的，或機台換過軟體、做過 PM，要問設備工程師。</p>');
+      : '<p class="muted small">' + span + ' EAP 沒有用 S2F15 改過這個值。如果值變了又找不到寫入紀錄，可能是有人在機台面板上改的，或機台換過軟體、做過 PM，要問設備工程師。</p>');
     parts.push('</div>');
     return parts.join('');
+  }
+
+  // 同一個參數在每一批的值，放在一起比
+  function paramByLot(p) {
+    const m = new Map();
+    const get = k => { let r = m.get(k); if (!r) m.set(k, r = { n: 0, vals: new Set(), bad: 0, wr: 0, tr: [], sure: true }); return r; };
+    for (const o of p.obs) for (const k of o.lots) { const r = get(k); r.n++; if (o.val != null) r.vals.add(String(o.val)); if (o.ok === false) r.bad++; if (!o.sure) r.sure = false; }
+    for (const w of p.writes) for (const k of w.lots) { const r = get(k); r.wr++; if (!w.sure) r.sure = false; }
+    for (const t of p.tr.values()) for (const [k, s] of t.byLot) if (k !== '-') { const r = get(k); r.tr.push(s); r.bad += s.bad; if (!s.sure) r.sure = false; }
+    if (!m.size) return '';
+    const hasQ = p.obs.length > 0, hasT = p.tr.size > 0;
+    const rng = s => s.lo <= s.hi ? (s.lo === s.hi ? String(s.lo) : s.lo + ' ～ ' + s.hi) : [...s.vals].join('、');
+    const all = S.lots.filter(L => m.has(L.vkey)).sort((a, b) => a.first - b.first), list = all.slice(-60);
+    return '<h3>各批比較</h3>' + (all.length > list.length ? '<p class="muted small">共 ' + all.length + ' 批，只列最後 60 批。</p>' : '') +
+      '<div class="tbl-wrap"><table><thead><tr><th>批號</th><th>機台</th><th>期間</th>' + (hasQ ? '<th>查到的值</th><th class="num">查詢次數</th>' : '') + (hasT ? '<th>製程數值範圍（S6F1）</th><th class="num">筆數</th>' : '') + '<th>結果</th></tr></thead><tbody>' +
+      list.map(L => { const r = m.get(L.vkey); return '<tr' + (r.bad ? ' class="hl"' : '') + '><td>' + lotChip(L.vkey, r.sure) + '</td><td class="mono">' + esc([...L.eqps].join('/') || '—') + '</td><td class="time">' + fmt(L.first, false) + ' ～ ' + fmt(L.last, false).slice(-8) + '</td>' +
+        (hasQ ? '<td class="mono">' + (r.vals.size ? esc([...r.vals].slice(0, 8).join('、')) + (r.vals.size > 8 ? '…（共 ' + r.vals.size + ' 種）' : '') : '<span class="muted">—</span>') + '</td><td class="num">' + num(r.n) + '</td>' : '') +
+        (hasT ? '<td class="mono">' + (r.tr.map(s => (r.tr.length > 1 ? 'TRID ' + esc(s.trid) + '：' : '') + esc(rng(s))).join('<br>') || '<span class="muted">—</span>') + '</td><td class="num">' + num(r.tr.reduce((a, s) => a + s.n, 0)) + '</td>' : '') +
+        '<td>' + (r.bad ? flowBadge('missing', r.bad + ' 次不符') : p.spec && (r.vals.size || r.tr.length) ? flowBadge('ok', '符合') : '<span class="muted">—</span>') + (r.wr ? ' <span class="muted small">EAP 寫入 ' + r.wr + ' 次</span>' : '') + '</td></tr>'; }).join('') + '</tbody></table></div>';
   }
 
   // 原始 SML：在每個值旁邊標出它是哪個 ECID／SVID、什麼參數、符不符合規格
@@ -876,11 +1178,11 @@
     if (e.src !== 'SML' || !/^S(1F[34]|2F1[3-6]|2F23|6F1)$/.test(e.tag)) return null;
     const PI = paramIndex();
     const lab = (kind, id, i) => {
-      const p = PI.get(kind, id), nm = pName(p);
+      const p = PI.get(kind, id), nm = pName(p), sp = scopedSpec(smlEqpOf(e.file,traceMachines()),kind === 'EC' ? 'S2F13' : 'S1F3',id,e.ts);
       return (i != null ? '#' + i + ' ' : '') + '<button class="linkbtn" data-act="param" data-key="' + esc(kind + '|' + id) + '">' + PIDN[kind] + ' ' + esc(id) + (nm ? ' ' + esc(nm) : '') + '</button>' +
-        (p && p.spec ? ' <span class="muted">標準 ' + esc(specTxt(p.spec)) + '</span>' : '');
+        (sp ? ' <span class="muted">標準 ' + esc(specTxt(sp)) + '</span>' : '');
     };
-    const judge = (kind, id, v) => { const p = PI.get(kind, id), ok = p && specJudge(p.spec, v); return ok === true ? ' <span class="ann-ok">✓</span>' : ok === false ? ' <span class="ann-bad">✕ 不符</span>' : ''; };
+    const judge = (kind, id, v) => { const ok = specJudge(scopedSpec(smlEqpOf(e.file,traceMachines()),kind === 'EC' ? 'S2F13' : 'S1F3',id,e.ts),v); return ok === true ? ' <span class="ann-ok">✓</span>' : ok === false ? ' <span class="ann-bad">✕ 不符</span>' : ''; };
     const L = e.leaves || [];
     if (e.tag === 'S2F13' || e.tag === 'S1F3') { const k = e.tag === 'S2F13' ? 'EC' : 'SV'; return L.map((l, i) => lab(k, l.value, i + 1)); }
     if (e.tag === 'S2F14' || e.tag === 'S1F4') {
@@ -910,7 +1212,7 @@
     return '<div class="tbl-wrap"><table><thead><tr><th>ECID</th><th>參數</th><th>系統標準值</th><th>機台實際值</th><th>結果</th></tr></thead><tbody>' +
       t.rows.map(r => '<tr' + (r.ok === false ? ' class="hl"' : '') + '><td class="mono num">' + esc(r.id) + '</td><td class="mono"><button class="linkbtn" data-act="param" data-key="EC|' + esc(r.id) + '" title="到參數查詢看這個參數每一次的值">' + esc(r.name || '（規格沒有這項）') + '</button></td><td class="mono">' + esc(r.target) + '</td><td class="mono">' + esc(r.val) + '</td><td>' +
         (r.ok === true ? flowBadge('ok', '符合') : r.ok === false ? flowBadge('missing', '不符') : '<span class="muted">—</span>') + '</td></tr>').join('') +
-      '</tbody></table></div><p class="muted small">' + fmt(t.ts, false) + ' EAP 用 S2F13 問 ' + t.rows.length + ' 項，' + (bad ? bad + ' 項不符' : '全部符合') + '。' +
+      '</tbody></table></div><p class="muted small">' + fmt(t.ts, false) + ' EAP 用 S2F13 問 ' + t.rows.length + ' 項，' + (bad ? bad + ' 項不符' : t.rows.some(r => r.ok == null) ? '尚有無法判定項目' : '全部符合') + '。' +
       ' <button class="linkbtn small" data-act="ctx" data-id="' + t.req.id + '">看 S2F13</button> <button class="linkbtn small" data-act="ctx" data-id="' + t.rsp.id + '">看 S2F14</button></p>';
   }
 
@@ -990,8 +1292,8 @@
     }
     if (X.svChecks.length) parts.push('<h3>有上下限的狀態值（用製程數值檢查）</h3><div class="tbl-wrap"><table><thead><tr><th>SVID</th><th>參數</th><th>範圍</th><th>這段時間的值</th><th>結果</th></tr></thead><tbody>' +
       X.svChecks.map(c => '<tr><td class="mono num">' + esc(c.sp.id) + '</td><td class="mono">' + esc(c.sp.name) + '</td><td class="mono">' + esc(specTxt(c.sp)) + '</td><td class="mono">' +
-        (c.n ? c.lo + ' ～ ' + c.hi + '（' + num(c.n) + ' 筆，TRID ' + esc(c.trid) + '）' : '—') + '</td><td>' +
-        (!c.n ? '<span class="muted">沒有收集這個值</span>' : c.bad ? flowBadge('missing', c.bad + ' 筆超出') + ' ' + link(c.firstBad, '第一筆') : flowBadge('ok', '都在範圍內')) + '</td></tr>').join('') + '</tbody></table></div>');
+        (c.n ? c.lo + ' ～ ' + c.hi + '（' + num(c.n) + ' 筆，TRID ' + esc(c.trid) + '）' : '—') + (c.skip ? '<div class="muted small">另有 ' + num(c.skip) + ' 筆在第一次讀到標準值之前，沒有判定</div>' : '') + '</td><td>' +
+        (!c.n ? '<span class="muted">' + (c.skip ? '沒有可用的標準值，無法判定' : '沒有收集這個值') + '</span>' : c.bad ? flowBadge('missing', c.bad + ' 筆超出') + ' ' + link(c.firstBad, '第一筆') : flowBadge('ok', '都在範圍內')) + '</td></tr>').join('') + '</tbody></table></div>');
     return '<div class="card"><h2>SML 機台通訊分析</h2><p class="desc">直接從 EAP 和機台之間的 SECS 訊息整理，CMD、Trace 看不到的細節（例如機台短暫離線、拒絕回應、數值收集被拒、機台常數的實際值）。</p>' + parts.join('') + '</div>';
   }
 
@@ -1018,7 +1320,7 @@
     }
     const out = [...m.values()];
     if (!out.length) return out;
-    const tr = S.ev.filter(e => e.src === 'TRACE' && e.text && e.text.includes('_PARAMETERNAME'));
+    const tr = (S.bySrc.get('TRACE') || []).filter(e => e.text && e.text.includes('_PARAMETERNAME'));
     for (const f of out) {
       const re = new RegExp('"row_R(\\d+)_PARAMETERNAME", 值: "' + f.param.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '"');
       for (const e of tr) {
@@ -1045,7 +1347,7 @@
     if (!ts.length) return '';
     const t = ts[ts.length - 1], same = ts.every(x => x.rows.map(r => r.val).join('|') === t.rows.map(r => r.val).join('|'));
     const bad = t.rows.filter(r => r.ok === false);
-    return '<details class="small" style="margin-top:4px"><summary>SML 完整對照：' + t.rows.length + ' 項機台常數，' + (bad.length ? bad.length + ' 項不符（' + bad.map(r => esc(r.name || r.id)).join('、') + '）' : '全部符合') +
+    return '<details class="small" style="margin-top:4px"><summary>SML 完整對照：' + t.rows.length + ' 項機台常數，' + (bad.length ? bad.length + ' 項不符（' + bad.map(r => esc(r.name || r.id)).join('、') + '）' : t.rows.some(r => r.ok == null) ? '尚有無法判定項目' : '全部符合') +
       (ts.length > 1 ? '，' + ts.length + ' 次比對機台回的值' + (same ? '都一樣' : '<b>不一樣</b>') : '') + '</summary>' + ecTableHtml(t) + '</details>';
   }
 
@@ -1162,7 +1464,7 @@
     const m = e.tag.match(/^S(\d+)F(\d+)$/);
     if (!m || !e.tid) return null;
     const want = 'S' + m[1] + 'F' + (+m[2] + 1);
-    return (S.tidIdx.get(e.tid) || []).find(x => x.src === 'SML' && x.tag === want && Math.abs(x.ts - e.ts) < 60000) || null;
+    return smlPair(e, want) || null;
   }
   const smlLeaves = t => !t ? [] : t.t === 'L' ? t.c.flatMap(smlLeaves) : [t.v];
 
@@ -1328,7 +1630,7 @@
     if (src === 'TRACE') return covered(ts);
     if (src === 'SML') return smlCovered(ts);
     const files = new Set(L.events.filter(e => e.src === 'CMD').map(e => e.file));
-    const evs = S.ev.filter(e => e.src === 'CMD' && files.has(e.file));
+    const evs = (S.bySrc.get('CMD') || []).filter(e => files.has(e.file));
     return evs.length && ts >= evs[0].ts - MIN && ts <= evs[evs.length - 1].ts + MIN;
   }
 
@@ -1621,16 +1923,16 @@
   function findScans(L) {
     const boxes = new Set(L.cassettes);
     const lo = L.first - 15 * MIN, hi = L.last + 5 * MIN;
-    const s3 = S.ev.filter(e => e.src === 'SML' && e.tag === 'S3F17' && e.ts >= lo && e.ts <= hi).map(parseS3F17)
+    const s3 = (S.byTag.get('SML|S3F17') || []).filter(e => e.ts >= lo && e.ts <= hi).map(parseS3F17)
       .filter(x => x.action === 'ProceedWithCarrier' && boxes.has(x.carrier));
     const out = [];
     for (const first of s3.filter(x => !x.slotMap)) {
       const second = s3.find(x => x.slotMap && x.carrier === first.carrier && x.ev.ts > first.ev.ts && x.ev.ts - first.ev.ts < 30 * MIN);
       const end = second ? second.ev.ts : first.ev.ts + 10 * MIN;
-      const scanEv = S.ev.find(e => e.src === 'SML' && e.ceid === '87543' && e.ts >= first.ev.ts && e.ts <= end &&
+      const scanEv = (S.bySrc.get('SML') || []).find(e => e.ceid === '87543' && e.ts >= first.ev.ts && e.ts <= end &&
         (e.text.match(/<L \[3\][^\n]*\n\s*<U1 \[1\] (\d+)>/) || [])[1] === first.ptn);
       const scan = scanEv ? { ev: scanEv, slots: u1List(scanEv.text, scanEv.text.indexOf('<L [3]') + 6) } : null;
-      const cmpEv = scanEv && S.ev.find(e => e.src === 'TRACE' && e.component === 'WS_WaferSlotCompare' && e.ts >= scanEv.ts - 1000 && e.ts <= end + 2000);
+      const cmpEv = scanEv && (S.bySrc.get('TRACE') || []).find(e => e.component === 'WS_WaferSlotCompare' && e.ts >= scanEv.ts - 1000 && e.ts <= end + 2000);
       let cmp = null;
       if (cmpEv) {
         const t = cmpEv.text, g = re => (t.match(re) || [])[1];
@@ -1648,20 +1950,20 @@
      機台回報：SML CEID 2 的 SubstrateInformation（SubstrateID、SlotNumber、ScribeID 刻號）
      讀到的刻號：CMD REMOTE_COMMAND_SEND SubStrateReading（Parameter1 = 批號.Slot，Parameter3 = 讀到的刻號） */
   function lotReads(L) {
-    return S.ev.filter(e => e.src === 'CMD' && e.tag === 'REMOTE_COMMAND_SEND' && (e.data || {}).EVENT === 'SubStrateReading' &&
+    return (S.byTag.get('CMD|REMOTE_COMMAND_SEND') || []).filter(e => (e.data || {}).EVENT === 'SubStrateReading' &&
       String(e.data.Parameter1 || '').replace(/\.\d+$/, '') === L.lot)
       .map(e => ({ slot: +String(e.data.Parameter1).split('.').pop(), id: e.data.Parameter3 || '', where: e.data.Parameter2 || '', ts: e.ts, ev: e }));
   }
   function lotSubstrates(L) {
     const lo = L.first - 5 * MIN, hi = L.last + 5 * MIN;
-    return S.ev.filter(e => e.src === 'SML' && String(e.ceid) === '2' && e.ts >= lo && e.ts <= hi && e.text.includes("'CJ-" + L.lot + "'")).map(e => {
+    return (S.bySrc.get('SML') || []).filter(e => String(e.ceid) === '2' && e.ts >= lo && e.ts <= hi && e.text.includes("'CJ-" + L.lot + "'")).map(e => {
       const g = k => (e.text.match(new RegExp("'" + k + "'>[^\\n]*\\n\\s*<\\w+ \\[\\d+\\]\\s*'?([^'>]*)'?>")) || [])[1] || '';
       return { slot: +g('SlotNumber') || null, id: g('SubstrateID'), scribe: g('ScribeID'), ts: e.ts, ev: e };
     });
   }
   function mesWaferList(L, ref) {
     const lo = L.first - 20 * MIN, hi = (L.jobStart != null ? L.jobStart : L.last) + MIN;
-    const c = S.ev.filter(e => e.src === 'TRACE' && e.ts >= lo && e.ts <= hi && /out_WaferIDList, 型態: STRING, 內容: "[^"]+"/.test(e.text))
+    const c = (S.bySrc.get('TRACE') || []).filter(e => e.ts >= lo && e.ts <= hi && /out_WaferIDList, 型態: STRING, 內容: "[^"]+"/.test(e.text))
       .map(e => ({ ev: e, ids: e.text.match(/out_WaferIDList, 型態: STRING, 內容: "([^"]+)"/)[1].split('|') }));
     return c.reverse().find(x => ref.some(id => x.ids.includes(id))) || null;
   }
@@ -1978,7 +2280,47 @@
     else if (S.tab === 'transfer') v.innerHTML = viewTransfer();
     else if (S.tab === 'params') v.innerHTML = viewParams();
     else if (S.tab === 'fdc') v.innerHTML = viewFdc();
+    else if (S.tab === 'diagnostic') v.innerHTML = viewDiagnostic();
     if (S.tab === 'overview') drawOverviewCharts();
+  }
+
+  function viewDiagnostic() {
+    const D = S.diag || (S.diag = { key: '', compare: false });
+    if (!D.drafts) D.drafts = new Map(); // 改過的 LINE 草稿，依批號站次保留
+    const L = S.lots.find(x => x.vkey === D.key) || S.lots.find(x => x.fails) || S.lots[0];
+    if (!L) return '<div class="card">沒有可辨識的批號紀錄。</div>';
+    D.key = L.vkey;
+    const extra = (L.loose || []).filter(x => !x.amb && x.how === '盒號相同').map(x => x.e);
+    const rows = window.CimDiagnosis.inspect(L, extra);
+    // 只看內容明確寫出這批批號、CJ 或盒號的請求；認得出機台時要同一台，認不出來就只靠批號／盒號和時間
+    const tm = traceMachines(), eqCache = new Map();
+    const eq = e => { if (!eqCache.has(e.file)) eqCache.set(e.file,smlEqpOf(e.file,tm)); return eqCache.get(e.file); };
+    const sml = S.bySrc.get('SML') || [], ids = [L.lot, 'CJ-' + L.lot, ...L.cassettes].map(x => "'" + x + "'");
+    for (const e of sml) {
+      const want = window.CimDiagnosis.requests[e.tag];
+      if (!want || e.ts < L.first || e.ts > L.last || (eq(e) && L.mach && eq(e)!==L.mach) || !ids.some(x => e.text.includes(x))) continue;
+      const reply = smlPair(e,want);
+      rows.push({ok:!!reply,level:reply?'已確認紀錄':'資料不足',kind:window.CimDiagnosis.category(e),msg:e.tag+' TID '+e.tid+'：'+(reply?'找到 '+want+' 回覆（不代表 ACK 成功）':'同檔案未找到可配對回覆，需確認跨檔案及通訊紀錄'),e});
+    }
+    rows.sort((a,b)=>(a.e?.ts??Infinity)-(b.e?.ts??Infinity));
+    const ecs = ecsFails(L);
+    const incs = (S.incs?.list || []).filter(i => i.members.some(e => e.lot === L.lot && e.ts >= L.first && e.ts <= L.last && L.events.some(x => x.id === e.id)) ||
+      // 要處理的原因，異常紀錄本身常常沒帶批號（例如 DCOPList 沒設定被退盒），改用原因分析對應到的批號
+      (i.sev === 'problem' && i.lots.includes(L.lot) && (!i.eqp || !L.mach || i.eqp === L.mach) && i.te >= L.first && i.ts <= L.last));
+    const ref = D.compare ? cmpCandidates(L).find(r => L.mach && r.mach === L.mach && L.oper && r.oper === L.oper && L.recipe && r.recipe === L.recipe) : null;
+    let diffs = [], unsure = [];
+    const DIFF = { value: '結果不同', path: '劇本路徑不同', content: '內容不同', missing: '成功批有，這批沒有這筆紀錄', nocov: '沒有 log，無法確認', notyet: '這批還沒做到這一步' };
+    if (ref) { const res = compareLots(L,L.mainAttempt || 0,ref,ref.mainAttempt || 0); for (const src of ['CMD','SML','TRACE']) for (const r of res[src] || []) if (DIFF[r.d]) (r.d === 'nocov' || r.d === 'notyet' ? unsure : diffs).push(src+' '+(r.b || r.a).label+'：'+(r.why || DIFF[r.d])); }
+    const bad = rows.filter(r => !r.ok); // 有正常回覆的 SML 只列在表格，不放進回報
+    const report = ['【Lot 異常診斷】','批號：'+L.lot,'機台：'+([...L.eqps].join('、') || '未知'),'站點：'+(L.oper || '未知'),'狀態：'+L.status,'LOG 時間：'+fmtRange(L.first,L.last),...ecs.map(f=>'ECS：'+f.param+'，標準 '+f.sys+'，實際 '+f.eqp),...bad.slice(0,30).map(r=>'['+r.level+'] '+(r.e?fmt(r.e.ts,false)+' ':'')+r.kind+'：'+r.msg),...(bad.length>30?['另有 '+(bad.length-30)+' 筆，請查原始紀錄。']:[]),...incs.slice(0,5).map(i=>'可能原因（規則推論）：'+i.title),...(ref?['參考批：'+ref.lot,...(diffs.length?diffs.slice(0,10):['和參考批沒有明顯差異'])]:[]),'結論：僅依已載入 LOG 判斷，未確認項目需現場複核。'].join('\n');
+    const dk = D.draftKey = L.lot+'|'+L.mach+'|'+L.first, edited = D.drafts.get(dk);
+    D.report = report;
+    const link = e => e && Number.isInteger(e.id) ? '<button class="linkbtn" data-act="ctx" data-id="'+e.id+'">'+fmt(e.ts,false)+'</button>' : '—';
+    return '<div class="card"><h2>自動異常診斷</h2><p class="desc">本機規則分析；缺少紀錄不等於作業失敗，可能原因需人工確認。</p><label>批號／站次 <select id="diagLot">'+S.lots.map(x=>'<option value="'+esc(x.vkey)+'"'+(x===L?' selected':'')+'>'+esc(x.vkey+' '+[...x.eqps].join('/')+' '+(x.oper||''))+'</option>').join('')+'</select></label> <button class="btn" data-act="diagcompare">'+(D.compare?'關閉':'執行')+'成功批比對</button><p>'+esc(L.status+'｜'+L.flow.verdict)+'</p></div>'+
+      '<div class="card"><h2>異常證據與待確認事項</h2><table class="mini"><thead><tr><th>時間</th><th>判定</th><th>類別</th><th>紀錄</th></tr></thead><tbody>'+rows.slice(0,200).map(r=>'<tr><td>'+link(r.e)+'</td><td>'+esc(r.level)+'</td><td>'+esc(r.kind)+'</td><td>'+esc(r.msg)+'</td></tr>').join('')+'</tbody></table><p class="desc">共 '+rows.length+' 筆，最多顯示 200 筆；無紀錄不代表正常。</p></div>'+
+      '<div class="card"><h2>ECS 與可能原因</h2>'+ecs.map(f=>'<p>'+esc(f.param+'：標準 '+f.sys+'／實際 '+f.eqp)+' '+link(f.evs[0])+'</p>').join('')+incs.map(i=>'<p>'+esc(i.title)+' <button class="linkbtn" data-act="incopen" data-key="'+esc(i.key)+'">查看既有原因分析</button></p><p class="desc">'+esc((i.todo||[]).join('；'))+'</p>').join('')+(!ecs.length&&!incs.length?'<p>沒有足夠證據定位原因。</p>':'')+'</div>'+
+      (D.compare?'<div class="card"><h2>成功批比對</h2>'+(ref?'<p>參考批：'+esc(ref.lot)+'</p>'+(diffs.length?diffs.slice(0,50).map(x=>'<p>'+esc(x)+'</p>').join(''):'<p>沒有明顯差異。</p>')+(unsure.length?'<details class="small"><summary>無法確認的步驟 '+unsure.length+' 項</summary>'+unsure.slice(0,50).map(x=>'<p>'+esc(x)+'</p>').join('')+'</details>':''):'<p>找不到同機台、同站、同 Recipe 的完整參考批。</p>')+'</div>':'')+
+      '<div class="card"><h2>LINE 回報草稿</h2><p class="desc">可以直接修改，切換批號、頁籤或執行比對都會保留你改的內容。要用目前的分析重寫，按「重新產生」。</p><textarea id="diagReport" rows="12" style="width:100%;box-sizing:border-box">'+esc(edited ?? report)+'</textarea><button class="btn" data-act="diagcopy">複製回報</button> <button class="btn" data-act="diagreset">重新產生</button></div>';
   }
 
   /* ================= 總覽 ================= */
@@ -2389,7 +2731,7 @@
       claim(inc, A.filter(e => free(e) && e.src === 'TRACE' && /^(ECS_COMPARE|COMPARE_SCENARIO|PRE_RUN_CHECK)$/.test(e.tag) && eqpOf(e) === x.eqp && x.evs.some(m => e.ts >= m.ts - 30000 && e.ts <= m.ts + 10000)));
       const first = x.evs[0];
       // 規格取這次比對當下（失敗前 1 分鐘內）的那一筆 Trace，列號才對得上
-      const pat = '"row_R', spEv = S.ev.filter(e => e.src === 'TRACE' && e.ts <= first.ts + 5000 && first.ts - e.ts < MIN && e.text && e.text.includes('值: "' + x.param + '"') && e.text.includes(pat)).pop();
+      const pat = '"row_R', spEv = (S.bySrc.get('TRACE') || []).filter(e => e.ts <= first.ts + 5000 && first.ts - e.ts < MIN && e.text && e.text.includes('值: "' + x.param + '"') && e.text.includes(pat)).pop();
       const spRow = spEv ? (spEv.text.match(new RegExp('"row_R(\\d+)_PARAMETERNAME", 值: "' + x.param.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '"')) || [])[1] : '';
       if (p && p.spec) step(inc, spEv || p.spec.ev, '規格（ECS_COMPARE 第 R' + esc(spRow || p.spec.row) + ' 列）：' + esc(x.param) + ' 用 S2F13 查 ECID <b>' + esc(p.id) + '</b>，標準值 <b>' + esc(p.spec.target || x.sys) + '</b>');
       const o = p && (p.obs.filter(o => o.ts <= first.ts + 5000).pop() || p.obs[0]);
@@ -2501,7 +2843,7 @@
       runs.forEach((r, ri) => {
         const ups = r.evs.filter(e => e.tag === 'UpLoad_SPC_DATA');
         const e0 = r.evs[0];
-        const js = S.ev.filter(e => e.src === 'CMD' && e.tag === 'JOB_STATUS' && e.lot === x.lot && e.ts <= e0.ts && e0.ts - e.ts < 2 * HOUR);
+        const js = (S.byTag.get('CMD|JOB_STATUS') || []).filter(e => e.lot === x.lot && e.ts <= e0.ts && e0.ts - e.ts < 2 * HOUR);
         const st = js.filter(e => (e.data || {}).JOB_STATUS === 'JOB_START').pop();
         if (st) step(inc, st, '第 ' + (ri + 1) + ' 次：' + esc(st.port ? 'P' + String(st.port).padStart(2, '0') + ' ' : '') + '作業開始');
         for (const u of ups) {
@@ -2545,10 +2887,10 @@
         step(inc, x.evs[0], '盒子 <b>' + esc(x.box) + '</b>' + (port ? ' 在 ' + port : '') + '，EAP 向 MES 查批號（GET_LOT_INFO）');
         step(inc, x.evs[0], 'MES 有批號 <b>' + esc(dLot) + '</b>，但回覆：<b>' + esc(msg) + '</b>');
         const tk2 = A.filter(e => e.src === 'CMD' && /TAKE_?OUT_?FOUP/i.test(e.tag) && e.cassette === x.box && e.ts >= x.evs[0].ts && e.ts - x.last < 5 * MIN);
-        const tkAll = S.ev.filter(e => e.src === 'CMD' && e.tag === 'TAKE_OUT_FOUP' && e.cassette === x.box && e.ts >= x.evs[0].ts && e.ts - x.last < 5 * MIN);
+        const tkAll = (S.byTag.get('CMD|TAKE_OUT_FOUP') || []).filter(e => e.cassette === x.box && e.ts >= x.evs[0].ts && e.ts - x.last < 5 * MIN);
         claim(inc, tk2);
         if (tkAll[0]) step(inc, tkAll[0], 'EAP 要求退盒（TAKE_OUT_FOUP）');
-        const mv = S.ev.find(e => e.src === 'CMD' && e.tag === 'MVIN' && e.lot === dLot && e.ts > x.last);
+        const mv = (S.byTag.get('CMD|MVIN') || []).find(e => e.lot === dLot && e.ts > x.last);
         const dl = mv && (mv.data || {}).SPC_DCOPList;
         if (mv) step(inc, mv, '之後 ' + hm(mv.ts) + ' 同一批進站' + (dl ? '，這時量測清單已經是 <b>' + esc(dl) + '</b>（中間有人補上）' : ''));
         inc.cause = 'MES 查得到批號 ' + esc(dLot) + '，但這批在這一站沒有設定 SPC 量測清單（DCOPList 是空的）。量測機台沒有量測清單就不知道要量哪些項目、量測值也上傳不了 SPC，所以 EAP 擋下來退盒。這不是盒號或批號綁定的問題。';
@@ -2589,7 +2931,7 @@
         const k = c.ts + c.access; if (seen.has(k)) continue; seen.add(k);
         step(inc, c.ev, c.port + ' 切成 <b>' + esc(c.access) + '</b>' + (c.access === 'MANUAL' ? '（人工上下貨）' : ''));
       }
-      for (const e of S.ev.filter(e => e.src === 'SML' && e.tag === 'S6F11' && e.ceid && eqpOf(e) === w.eqp && e.ts > w.a && e.ts <= end && !(DICT.ceid[e.ceid] || {}).conn && /盒子|carrier|Port|clamp/i.test(ceidName(e.ceid) || '')).slice(0, 8))
+      for (const e of (S.byTag.get('SML|S6F11') || []).filter(e => e.ceid && eqpOf(e) === w.eqp && e.ts > w.a && e.ts <= end && !(DICT.ceid[e.ceid] || {}).conn && /盒子|carrier|Port|clamp/i.test(ceidName(e.ceid) || '')).slice(0, 8))
         step(inc, e, '機台事件 CEID ' + esc(e.ceid) + ' ' + esc(ceidName(e.ceid)));
       const firstOf = new Map(); for (const e of inc.members) if (!firstOf.has(e._g)) firstOf.set(e._g, e);
       for (const e of firstOf.values()) step(inc, e, '異常：' + esc(normTitle(e.title).slice(0, 90)) + (inc.members.filter(x => x._g === e._g).length > 1 ? '（' + inc.members.filter(x => x._g === e._g).length + ' 筆）' : ''));
@@ -2636,6 +2978,47 @@
       inc.todo = ['請派工系統確認 ' + eqp + ' 的 Port 設定，把 ' + port + ' 加上；或確認這個 Port 本來就不用自動派工。'];
     }
 
+    // 5b-2. EAP 呼叫外部服務時必要參數是空的（回報 RTD 沒帶機台名稱等），同機台、同服務、同參數算一個原因
+    const emptyBy = new Map();
+    for (const e of A) {
+      if (!free(e) || !e.emptyArg) continue;
+      const k = [eqpOf(e), e.emptyArg.method, e.emptyArg.arg].join('|'); if (!emptyBy.has(k)) emptyBy.set(k, []); emptyBy.get(k).push(e);
+    }
+    if (emptyBy.size) {
+      const argOf = (e, n) => ((e.text || '').split('產生PD變數')[0].match(new RegExp('名稱: ' + n + ', 型態: \\w+, 值: "([^"]*)"')) || [])[1] || '';
+      const calls = new Map(); // 服務 → 全部呼叫，用來算失敗比例、找有帶參數的機台
+      const want = new Set([...emptyBy.values()].map(v => v[0].emptyArg.method));
+      for (const e of S.bySrc.get('TRACE') || []) {
+        const m = /^WS_/.test(e.component || '') && e.text.match(/呼叫的方法名稱:\s*(\S+)/);
+        if (m && want.has(m[1])) { let a = calls.get(m[1]); if (!a) calls.set(m[1], a = []); a.push(e); }
+      }
+      for (const [k, evs] of emptyBy) {
+        const [eqp, method, arg] = k.split('|'), rtd = /^ReportRTDService/.test(method), all = calls.get(method) || [];
+        const mine = all.filter(e => eqpOf(e) === eqp), good = [...new Set(all.filter(e => argOf(e, arg)).map(eqpOf))].filter(x => x && x !== eqp);
+        const inc = mk({ kind: 'emptyarg', sev: 'warn', eqp, title: rtd ? 'EAP 回報派工系統（RTD）失敗：' + (arg === 'in_EQPName' ? '沒帶機台名稱' : '參數 ' + arg + ' 是空的') + '（' + evs.length + ' 次）' : 'EAP 呼叫 ' + method + ' 失敗：參數 ' + arg + ' 是空的（' + evs.length + ' 次）' });
+        claim(inc, evs);
+        // 每種回報事件列第一次；不是 RTD 的只列第一次和最後一次
+        const seen = new Map();
+        if (rtd) for (const e of evs) { const ev = argOf(e, 'in_Event'); if (!seen.has(ev)) seen.set(ev, { e, n: 0 }); seen.get(ev).n++; }
+        if (rtd) for (const [ev, x] of seen) {
+          const na = v => (v && v !== 'NA' ? v : ''), port = argOf(x.e, 'in_PortID'), box = na(argOf(x.e, 'in_FoupID')), lot = na(argOf(x.e, 'in_Schedule'));
+          step(inc, x.e, '回報 <b>' + esc(ev) + '</b>（' + (x.n > 1 ? '第一次：' : '') + esc([/^P\d+$/.test(port) ? port : '', box && '盒號 ' + box, lot && '批號 ' + lot].filter(Boolean).join('，') || '沒有 Port、盒號') + '）：對方回 ' + esc(arg) + ' 是空的' + (x.n > 1 ? '，共 ' + x.n + ' 次' : ''));
+        } else {
+          step(inc, evs[0], '第一次：對方回 <b>' + esc(arg) + '</b> 是空的');
+          if (evs.length > 1) step(inc, evs[evs.length - 1], '最後一次，一樣是空的');
+        }
+        // 同一台機台的 SetPortInfo 有沒有正常更新：證明機台名稱在別的呼叫是有的
+        const spi = rtd && arg === 'in_EQPName' ? (S.bySrc.get('TRACE') || []).find(e => /呼叫的方法名稱:\s*SetPortInfo/.test(e.text || '') && eqpOf(e) === eqp && argOf(e, 'eqpName') && e.ts >= evs[0].ts - MIN) : null;
+        if (spi) step(inc, spi, '對照：同一台的 Port 狀態更新（SetPortInfo）有帶機台名稱 <b>' + esc(argOf(spi, 'eqpName')) + '</b>，' + esc(argOf(spi, 'portId')) + ' ' + esc(argOf(spi, 'portIdStatus')));
+        inc.steps.sort((a, b) => a.ts - b.ts);
+        inc.cause = 'EAP 呼叫 <b>' + esc(method) + '</b> 時，必要參數 <b>' + esc(arg) + '</b> 是空的，對方不收（回傳 False）。' + (mine.length ? '這段 log 這台呼叫 ' + mine.length + ' 次，失敗 ' + evs.length + ' 次' + (mine.length === evs.length ? '，<b>每次都失敗</b>，所以比較像 EAP 設定問題，不是偶發' : '') + '。' : '') +
+          (spi ? '同一台的 SetPortInfo 有帶機台名稱，所以只有這個呼叫的參數沒設好。' : '') + (good.length ? '同時載入的 ' + esc(good.join('、')) + ' 有帶這個參數，可以拿來對照設定。' : '') +
+          '<br><span class="small">Trace 把這種失敗記成 INFO，要看「執行後回傳」才看得出來。</span>';
+        inc.impact = rtd ? '上面列出的回報都沒有送進派工系統（' + evs.length + ' 次）。對派工的實際影響從 log 看不出來，要問派工系統。' : '這 ' + evs.length + ' 次的資料都沒有送出去。';
+        inc.todo = ['請 EAP 檢查劇本 ' + [...new Set(evs.map(e => e.tag))].join('、') + ' 的 ' + [...new Set(evs.map(e => e.component))].join('、') + ' 元件，參數 ' + arg + ' 綁到哪個變數。'].concat(rtd ? ['請派工系統確認少了這些回報有沒有影響派工或盒子位置。'] : []);
+      }
+    }
+
     // 5c. 機台送了 EAP 沒有定義的事件（S6F11 收到未定義的事件）
     const undefBy = new Map();
     for (const e of A) {
@@ -2646,7 +3029,7 @@
       const [eqp, ceid] = k.split('|'), nm = ((DICT.ceid || {})[ceid] || {}).name || '';
       const inc = mk({ kind: 'undef', sev: 'normal', eqp, title: '機台送了 EAP 沒有處理的事件 CEID ' + ceid + (nm ? ' ' + nm : '') + '（' + evs.length + ' 次）' });
       claim(inc, evs);
-      const sm = S.ev.find(x => x.src === 'SML' && x.tag === 'S6F11' && String(x.ceid) === ceid && Math.abs(x.ts - evs[0].ts) < 5000);
+      const sm = (S.byTag.get('SML|S6F11') || []).find(x => String(x.ceid) === ceid && Math.abs(x.ts - evs[0].ts) < 5000);
       if (sm) step(inc, sm, '機台送 S6F11 CEID ' + esc(ceid));
       step(inc, evs[0], 'EAP 的 S6F11_EventReport 找不到 CEID ' + esc(ceid) + ' 的處理劇本，直接略過');
       inc.cause = '機台有啟用 CEID ' + esc(ceid) + (nm ? '（' + esc(nm) + '）' : '') + ' 這個事件，但 EAP 沒有定義對應的劇本，所以收到後不做任何事。通常不影響生產。';
@@ -3235,10 +3618,20 @@
     return new RegExp('(^|[^0-9A-Za-z])' + String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![0-9A-Za-z])');
   }
 
+  let timelineCache = null;
+  function timeBound(ts, upper) {
+    let lo = 0, hi = S.ev.length;
+    while (lo < hi) { const mid = lo + Math.floor((hi - lo) / 2); if (S.ev[mid].ts < ts || (upper && S.ev[mid].ts === ts)) lo = mid + 1; else hi = mid; }
+    return lo;
+  }
   function tlMatches() {
     const f = S.tl, q = f.q.trim().toLowerCase();
     const lotRe = f.lot ? wordRe(f.lot) : null;
-    return S.ev.filter(e => {
+    const key = JSON.stringify([f.src, f.cat, q, f.from, f.to, f.group, f.run, f.lot]);
+    if (timelineCache && timelineCache.key === key) return timelineCache.list;
+    const start = f.from == null ? 0 : timeBound(f.from, false);
+    const end = f.to == null ? S.ev.length : timeBound(f.to, true);
+    const list = S.ev.slice(start, end).filter(e => {
       if (!f.src[e.src]) return false;
       if (f.cat === 'any') { if (!e.cat) return false; } else if (f.cat && e.cat !== f.cat) return false;
       if (f.from != null && e.ts < f.from) return false;
@@ -3246,9 +3639,11 @@
       if (f.group && e._g !== f.group) return false;
       if (f.run != null) { const r = S.runOf.get(e.id); if (!r || r.id !== f.run) return false; }
       if (lotRe && e.lot !== f.lot && e.cassette !== f.lot && !lotRe.test(e.text)) return false; // 批號或盒號，完全比對
-      if (q) { if (e._lc === undefined) e._lc = (e.tag + ' ' + e.title + ' ' + e.text).toLowerCase(); if (!e._lc.includes(q)) return false; }
+      if (q) { if (!(e.tag + " " + e.title + " " + e.text).toLowerCase().includes(q)) return false; }
       return true;
     });
+    timelineCache = { key, list };
+    return list;
   }
 
   function viewTimelineShell() {
@@ -3567,7 +3962,7 @@
     }
     else if (!r.parent) {
       // 外部系統送來的 CMD REQUEST（例如派工系統的 PRE_RUN_CHECK）
-      const req = S.ev.find(x => x.src === 'CMD' && x.tag === r.name && x.dir === 'REQUEST' && Math.abs(x.ts - r.ts) <= 3000);
+      const req = (S.bySrc.get('CMD') || []).find(x => x.tag === r.name && x.dir === 'REQUEST' && Math.abs(x.ts - r.ts) <= 3000);
       if (req) parts.push('<div class="run-row"><b>觸發來源</b><span>外部系統送來的 CMD REQUEST <button class="linkbtn mono" data-act="ctx" data-id="' + req.id + '">' + esc(req.tag) + ' ' + fmt(req.ts) + '</button></span></div>');
     }
     if (chain.length > 1 || r.callerComp) {
@@ -3603,7 +3998,7 @@
     // 對應的 CMD
     const names = new Set([r.name, ...r.children.map(c => c.name)]);
     const mine = new Set([r, ...r.children]);
-    const cmds = S.ev.filter(x => x.src === 'CMD' && names.has(x.tag) && x.ts >= r.ts - 3000 && x.ts <= r.last + 3000 && runsForEvent(x).some(y => mine.has(y))).slice(0, 12);
+    const cmds = (S.bySrc.get('CMD') || []).filter(x => names.has(x.tag) && x.ts >= r.ts - 3000 && x.ts <= r.last + 3000 && runsForEvent(x).some(y => mine.has(y))).slice(0, 12);
     if (cmds.length) {
       parts.push('<div class="run-row"><b>對應的 CMD</b><table class="mini"><tbody>' + cmds.map(x => '<tr class="click" data-act="ctx" data-id="' + x.id + '"><td class="time">' + fmt(x.ts) + '</td><td>' +
         catBadge(x.cat) + '</td><td class="mono nowrap">' + esc(x.tag) + '</td><td class="wrap">' + esc(x.title) + '</td></tr>').join('') + '</tbody></table></div>');
@@ -3645,11 +4040,12 @@
   const CARRIER_TXT = { arrive: '盒子到站', remove: '盒子移走', readyLoad: '可以上貨', readyUnload: '可以下貨', clamp: '夾住', unclamp: '鬆開', rfid: '讀盒號' };
   const carrierKind = logic => (CARRIER_KIND.find(([re]) => re.test(logic)) || [])[1] || null;
   function traceMachines() {
+    if (S.traceMachineCache) return S.traceMachineCache;
     const cnt = new Map();
     for (const e of S.ev) if (e.src === 'TRACE') for (const m of (e.text || '').matchAll(/\bE\d{7}\b/g)) { let c = cnt.get(e.file); if (!c) cnt.set(e.file, c = {}); c[m[0]] = (c[m[0]] || 0) + 1; }
     const out = new Map();
     for (const [f, c] of cnt) out.set(f, Object.entries(c).sort((a, b) => b[1] - a[1])[0][0]);
-    return out;
+    return (S.traceMachineCache = out);
   }
   function buildCarrierEvents() {
     const out = [], tm = traceMachines();
@@ -3710,7 +4106,7 @@
         foup: id ? id.slice(0, 8) : '', id, ok: e.cat !== 'fail' && !!id, msg: id ? '' : m[2], trig: null });
     }
     jobs.sort((a, b) => a.ts - b.ts);
-    const s6 = S.ev.filter(e => e.src === 'SML' && e.tag === 'S6F11' && /^(87501|87532|87561)$/.test(e.ceid));
+    const s6 = (S.byTag.get('SML|S6F11') || []).filter(e => /^(87501|87532|87561)$/.test(e.ceid));
     for (const j of jobs) {
       j.lot = '';
       if (!j.foup) {
@@ -3756,7 +4152,7 @@
      有對到搬入指令的，把到站時間補進那筆指令；對不到的（RTD 手動派貨、人工放上）另外列一列 */
   function buildArrivals() {
     const evMach = e => { if (e.eqp) return e.eqp; const m = S.mach && S.mach.get(e.file); return m && !m.startsWith('dir:') ? m : ''; };
-    const cmdLike = S.ev.filter(e => e.src === 'CMD').concat(S.cmdTrace || []).sort((a, b) => a.ts - b.ts);
+    const cmdLike = (S.bySrc.get('CMD') || []).concat(S.cmdTrace || []).sort((a, b) => a.ts - b.ts);
     const evName = e => String((e.data || {}).EVENT || '');
     const list = [];
     const sameM = (a, b) => !a || !b || a === b;
@@ -4229,7 +4625,7 @@
   const GB_CMD_TAGS = new Set(['JOB_STATUS', 'MVOUT', 'WAFER_COUNT', 'E142_OTHER_INFO_INSERT', 'TAKE_OUT_FOUP', 'RUN_FAIL', 'CASSETTE_FUNCTION', 'EQP_MSG']);
   function gbIssues(recs) {
     const issues = [], st = new Map();
-    const cmd = S.ev.filter(e => e.src === 'CMD' && e.lot && e.port && GB_CMD_TAGS.has(e.tag) && covered(e.ts));
+    const cmd = (S.bySrc.get('CMD') || []).filter(e => e.lot && e.port && GB_CMD_TAGS.has(e.tag) && covered(e.ts));
     const items = recs.map(r => ({ ts: r.ts, r })).concat(cmd.map(e => ({ ts: e.ts, e }))).sort((a, b) => a.ts - b.ts);
     const seen = new Set();
     const lotOf = (eqp, port) => st.get(eqp + '|Port' + String.fromCharCode(64 + +port.replace(/\D/g, '')) + '_LOTID');
@@ -4474,7 +4870,10 @@
     const t = ev.target.closest('[data-act]');
     if (!t || ev.target.closest('input[type=checkbox]')) return;
     const a = t.dataset.act;
-    if (a === 'tlcat') goTimeline({ cat: t.dataset.cat });
+    if (a === 'diagcompare') { S.diag.compare = !S.diag.compare; render(); }
+    else if (a === 'diagreset') { S.diag.drafts.delete(S.diag.draftKey); $('#diagReport').value = S.diag.report; status('已用目前的分析重新產生', 2000); }
+    else if (a === 'diagcopy') { const el = $('#diagReport'); el.select(); if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(el.value).then(()=>status('已複製',2000)).catch(()=>status('請按 Ctrl+C 複製',3000)); else status('請按 Ctrl+C 複製',3000); }
+    else if (a === 'tlcat') goTimeline({ cat: t.dataset.cat });
     else if (a === 'range') goTimeline({ from: +t.dataset.from, to: +t.dataset.to });
     else if (a === 'anomcat') { S.anom.cat = t.dataset.cat; S.anom.open = null; render(); }
     else if (a === 'gocheck') { S.tab = 'transfer'; render(); const x = document.getElementById('gbcheck'); if (x) x.scrollIntoView({ block: 'start' }); }
@@ -4491,17 +4890,22 @@
     else if (a === 'grouptl') {
       const g = S.groups.find(x => x.key === t.dataset.key);
       goTimeline({ group: g.key, groupLabel: CATS[g.cat].label + ' ' + g.title });
-    } else if (a === 'ctx' && (S.tab === 'lots' || S.tab === 'transfer' || S.tab === 'anomaly' || S.tab === 'params' || S.tab === 'fdc' || t.closest('#drawer'))) {
+    } else if (a === 'ctx' && (S.tab === 'lots' || S.tab === 'transfer' || S.tab === 'anomaly' || S.tab === 'params' || S.tab === 'fdc' || S.tab === 'diagnostic' || t.closest('#drawer'))) {
       // 批次追蹤、搬運頁：在右側面板看詳細，不跳到時間軸
       openDrawer({ ev: S.all[+t.dataset.id] });
     } else if ((a === 'runopen' || a === 'runtl') && (S.tab === 'lots' || S.tab === 'transfer' || S.tab === 'anomaly' || S.tab === 'params' || S.tab === 'fdc') && !t.closest('#drawer')) {
       openDrawer({ run: S.runs[+t.dataset.run] });
     } else if (a === 'param') {
-      S.paramView.sel = t.dataset.key || null;
-      if (S.paramView.sel && S.tab !== 'params') { closeDrawer(); S.paramView.q = ''; }
+      S.paramView.sel = t.dataset.key || null; S.paramView.mode = 'param';
+      if (S.paramView.sel && S.tab !== 'params') { closeDrawer(); S.paramView.q = ''; setParamLot(''); }
       S.tab = 'params'; render();
       const d = document.getElementById('paramDetail'); if (d) d.scrollIntoView({ block: 'start' }); else window.scrollTo({ top: 0 });
-    } else if (a === 'drawerclose') closeDrawer();
+    } else if (a === 'pmode') { S.paramView.mode = t.dataset.mode; S.paramView.q = ''; render(); }
+    else if (a === 'ceidsel') {
+      S.paramView.ceid = t.dataset.key || ''; render();
+      const d = document.getElementById('paramDetail'); if (d) d.scrollIntoView({ block: 'start' }); else window.scrollTo({ top: 0 });
+    } else if (a === 'paramlot') { setParamLot(t.dataset.lot); render(); }
+    else if (a === 'drawerclose') closeDrawer();
     else if (a === 'drawerback') { const p = drawerHist.pop(); if (p) openDrawer(p, true); }
     else if (a === 'runopen' && t.closest('#drawer')) openDrawer({ run: S.runs[+t.dataset.run] });
     else if (a === 'ctx' || a === 'ctxgo') {
@@ -4529,9 +4933,16 @@
     else if (a === 'page') { S.tl.page = +t.dataset.p; S.tl.open = null; renderTimelineResults(); $('#tlResults').scrollIntoView({ block: 'start' }); }
   }
 
+  // 記下選的是哪一批的哪一站：多載檔案後 #1、#2 會重排
+  function setParamLot(k) {
+    const L = S.lots.find(x => x.vkey === k);
+    S.paramView.lot = k || ''; S.paramView.at = L ? { lot: L.lot, mach: L.mach, first: L.first } : null;
+  }
+
   let debounce = null;
   function onInput(ev) {
     const id = ev.target.id;
+    if (id === 'diagReport') { S.diag.drafts.set(S.diag.draftKey, ev.target.value); return; }
     if (id === 'tlQ') {
       clearTimeout(debounce);
       debounce = setTimeout(() => { S.tl.q = ev.target.value; S.tl.page = 0; S.tl.open = null; renderTimelineResults(); }, 250);
@@ -4556,7 +4967,11 @@
   function onChange(ev) {
     const t = ev.target;
     if (t.dataset.file !== undefined) { S.files[+t.dataset.file].on = t.checked; refreshActive(); return; }
-    if (t.id === 'chartDay') { S.chartDay = t.value; drawTrend(); }
+    if (t.id === 'paramLot') { setParamLot(t.value); render(); }
+    else if (t.id === 'ceidEqp') { S.paramView.eqp = t.value; render(); }
+    else if (t.id === 'ceidHandled') { S.paramView.handled = t.checked; render(); }
+    else if (t.id === 'diagLot') { S.diag.key = t.value; render(); }
+    else if (t.id === 'chartDay') { S.chartDay = t.value; drawTrend(); }
     else if (t.id === 'tlCat') { S.tl.cat = t.value; S.tl.page = 0; S.tl.open = null; renderTimelineResults(); }
     else if (t.id === 'tlFrom') { S.tl.from = fromInput(t.value); S.tl.page = 0; renderTimelineResults(); }
     else if (t.id === 'tlTo') { S.tl.to = fromInput(t.value); S.tl.page = 0; renderTimelineResults(); }
@@ -4604,7 +5019,7 @@
     $('#inFolder').onchange = e => { loadFiles([...e.target.files]); e.target.value = ''; };
     $('#inFiles').onchange = e => { loadFiles([...e.target.files]); e.target.value = ''; };
     $('#btnClear').onclick = () => {
-      S.files = []; S.tl = defaultTl(); S.anom = { cat: '', open: null }; S.lotView.sel = null; S.chartDay = ''; S.tab = 'overview';
+      S.files = []; S.tl = defaultTl(); S.paramView = { q: '', sel: null, lot: '', at: null, mode: 'param', eqp: '', ceid: '', handled: false }; S.anom = { cat: '', open: null }; S.lotView.sel = null; S.chartDay = ''; S.tab = 'overview';
       rebuild();
     };
     // 頂部快速查詢：批號或盒號 → 批次追蹤頁；完全符合某個批號就直接展開
