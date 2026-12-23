@@ -2,8 +2,8 @@ const fs=require('fs'),path=require('path'),vm=require('vm'),assert=require('ass
 const root=path.join(__dirname,'..');
 const ctx={console,window:{},document:{addEventListener(){},querySelector(){return {hidden:false}}},setTimeout,clearTimeout,TextDecoder};
 ctx.window=ctx; vm.createContext(ctx);
-for(const f of ['data/dictionary.js','js/parsers.js','js/diagnostic.js']) vm.runInContext(fs.readFileSync(path.join(root,f),'utf8'),ctx);
-let code=fs.readFileSync(path.join(root,'js/app.js'),'utf8').replace(/\r/g,'').replace('    render();\n  }\n\n  /* ================= 衍生資料','    /* test: skip DOM */\n  }\n\n  /* ================= 衍生資料').replace('  init();','  window.test={S,rebuild,smlPair,smlReq,scopedSpec,paramIndex,ecTableHtml,viewDiagnostic};');
+for(const f of ['data/dictionary.js','js/parsers.js','js/diagnostic.js','js/takeout.js','js/spc.js']) vm.runInContext(fs.readFileSync(path.join(root,f),'utf8'),ctx);
+let code=fs.readFileSync(path.join(root,'js/app.js'),'utf8').replace(/\r/g,'').replace('    render();\n  }\n\n  /* ================= 衍生資料','    /* test: skip DOM */\n  }\n\n  /* ================= 衍生資料').replace('  init();','  window.test={S,rebuild,smlPair,smlReq,scopedSpec,paramIndex,ecTableHtml,viewDiagnostic,viewTakeout};');
 vm.runInContext(code,ctx);
 const t=ctx.window.test,P=ctx.window.LogParsers;
 const dir=process.argv[2];

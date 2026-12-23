@@ -28,6 +28,8 @@
 | **FDC** | 開工前的 aFDC 管制界線檢查、每片作業開始／結束的上傳通知（見下方「FDC」） |
 | **時間軸** | 三種 log 依時間合併。可篩選來源、分類、文字、時間區間；點一列看原始內容、同 TID 的對應訊息，或「前後 30 秒」看當時所有 log 發生了什麼 |
 | **自動異常診斷** | 選一個批號站次，把這批的異常紀錄、流程缺漏、ECS 不符、可能原因和成功批比對整理在一頁，並產生 LINE 回報草稿（見下方「自動異常診斷」） |
+| **取貨異常查證** | 每一次取貨失敗（`EAP_TAKEOUT_FOUP`／`LoadPortDemandTakeOutFOUP`）的 CMD → Trace → SML 證據時間軸（見下方「取貨異常查證」） |
+| **SPC 異常查證** | 開工前 SPC DCOP 查詢失敗（例如 HTTP 403）的證據時間軸（見下方「SPC 異常查證」） |
 | **劇本耗時** | 從 Trace 統計每個劇本的次數、平均、P95、最長耗時，以及逾時 / WARN / ERROR 次數 |
 
 ## 從 CMD 一路查到 Trace、SML
@@ -82,7 +84,7 @@ EAP 用 S1F3 問機台，再呼叫 `SetPortInfo` 回報給系統，每個 Port �
 - 觸發：要貨（DEMAND_PROD）前、盒子放上或移走（CEID 87500 / 87501）、連線切換（CEID 1000 / 1001 / 1002）、存取模式切換（CEID 1064，推測）、每 10 分鐘定時更新。`SetPortInfo` 回傳 False 多半是「狀態沒變不用更新」，不是錯誤。
 - HeartBeat 斷線時只回報 OFFLINE，Port 狀態和存取模式沿用前一筆。
 - 沒有 Trace 的時段，用要貨失敗訊息裡的 `Conn_Status / Port_Status / Access_Mode` 補上。
-- **派工模式（RTD Mode）**：只出現在要貨／退盒的回覆訊息裡（`RTD_Mode:SELECT | RTD_Port_Status:ACTIVE`）。`SELECT` = 派工系統是選批模式，EAP 自己要貨會被拒絕（「RTD Mode不是AUTO」），改由派工系統選批後送派工檢查；空值 = 派工系統沒設定；要貨成功拿到 TransferJobID 推定是 `AUTO`；「Port 不存於系統中」= 派工系統沒登記這個 Port（另外寫成註記，不畫成模式）。
+- **派工模式（RTD Mode）**：只出現在要貨／退盒的回覆訊息裡（`RTD_Mode:SELECT | RTD_Port_Status:ACTIVE`）。`SELECT` = 人工指定派工，**不是異常**；EAP 自己要貨會被拒絕（「RTD Mode不是AUTO」），由人員選批後派工系統送派工檢查；空值 = 派工系統沒設定；要貨成功拿到 TransferJobID 推定是 `AUTO`；「Port 不存於系統中」= 派工系統沒登記這個 Port（另外寫成註記，不畫成模式）。
   - **從派工檢查推斷 SELECT**：要貨回覆要等盒子拿走、EAP 要下一批貨時才有，所以最早也在出站後才看得到，時間軸會變成「先上機才切 SELECT」。因此派工系統送 `PRE_RUN_CHECK` 後盒子到站、但 EAP 沒有要貨也沒有搬運單（搬運指令表的「⇣ 到站」列）時，也推斷當時是 `SELECT`，從派工檢查那一刻開始畫。例如 12/14 E0194456 53BWNA：14:06:25 派工檢查 → SELECT 從這裡開始，14:23:43 要貨失敗訊息確認。滑過色塊會寫「推斷」，以及之後有沒有要貨回覆訊息確認。AUTO 模式下派工系統也會送派工檢查，但那時 EAP 有搬入指令，不會被推斷成 SELECT（10/29 全自動資料驗證過）。批號頁「製造部手動派貨」寫的派工模式只引用實際回覆訊息，不引用推斷。
 - **機台模式時間軸**（「搬運與機台狀態」頁最上方）：每台機台一張，依時間畫出連線（REMOTE／LOCAL／OFFLINE）、各 Port 存取模式（AUTO／MANUAL）、派工模式（AUTO／SELECT／未設定），最下面一列是同時間在機台上的批號（進站～出站，點了打開批號頁）。顏色分四類：天車可用（REMOTE、AUTO）、人工／本機（LOCAL、MANUAL）、派工系統選批（SELECT）、其他，每段都寫文字。一個狀態從這筆紀錄持續到下一筆不同的紀錄；**超過 30 分鐘沒有任何紀錄的時段畫成虛線「沒有紀錄」**（實線只畫到最後一筆後 10 分鐘），那段期間的狀態不確定，例如 12/14 E0194456 在 12:28～14:23 沒有任何狀態紀錄，所以看不出 53BWNA 14:08 到站時 Port 是不是 AUTO。滑過色塊看起訖時間和依據，點色塊看原始紀錄。
 - 批號的「上下貨」欄：上貨和下貨分開判斷（常常不一樣，例如人工放上、天車搬走），兩邊相同時只顯示一個標記，不同時顯示「上 ○○ / 下 ○○」。Port 存取模式 AUTO 只代表 Port 接受天車，不代表盒子真的是天車送來的，所以不單獨拿來判定天車。
@@ -234,7 +236,8 @@ SML 是 EAP 和機台之間的原始 SECS 訊息，CMD、Trace 看不到的細�
 | 量測資料異常、沒有出帳 | CMD UpLoad_SPC_DATA `Out_Result: false`、REPORT_MSG `EAP_EQP_AUTOSPC`（`Status: False`）、「Measurement Error – TrackOut Not Executed」 | 同機台同批號算一個原因，3 分鐘內算同一次作業：作業開始 → 每個量測項目上傳的值（`in_DataValue` 拆成「值@(x,y)」，值是 0 的標粗）→ AUTOSPC 檢查不過 → 沒有出帳；重做幾次都在同一點是 0，判斷成量測點本身量不到 |
 | MES 查不到批號 | GET_LOT_INFO 失敗（REPORT_MSG、RUN_FAIL、同訊息的 EQP_MSG）、同盒號的退盒失敗 | 盒號、Port、MES 回覆、退盒時 Port 是不是 MANUAL、之後同盒號有沒有查到批號。訊息是 `DCOPList:Null_Value` 時改判成「這批在這站沒有設定 SPC 量測清單」：MES 有批號，是量測清單沒建；會列出之後進站時 `SPC_DCOPList` 補上的值 |
 | 人員在機台端操作 | 機台 LOCAL 期間的光柵、等待盒子確認、Port MANUAL 退盒失敗 | SML 看到機台切 LOCAL → Port 切 MANUAL → 鬆開／移走盒子 → 切回 AUTO／REMOTE |
-| 派工系統不是 AUTO | 「RTD Mode 不是 AUTO」要貨失敗 | 每次的 RTD_Mode、機台連線狀態、Port 模式；機台是 REMOTE＋AUTO 也被擋，代表是派工系統的設定 |
+| 開工前 SPC DCOP 查詢失敗 | Trace SPC_Data_Upload 劇本裡 `GetDCOPbyLotCurrentStep` 失敗、後續 `out_Message` 取不到 | 同機台、同服務、同 HTTP 碼算一個原因：CMD 觸發 → 服務回什麼 → 後面有沒有 JOB_START。403 是服務拒絕請求，不代表 DCOP 沒設定 |
+| 派工系統不是 AUTO | 「RTD Mode 不是 AUTO」要貨失敗。只有 SELECT 時等級是「正常」（人工指定派工），其他是「要注意」 | 每次的 RTD_Mode、機台連線狀態、Port 模式；機台是 REMOTE＋AUTO 也被擋，代表是派工系統的設定 |
 | 派工系統沒有登記 Port | 「Port 不存於系統中」 | 哪個 Port、幾次 |
 | EAP 呼叫外部服務沒帶必要參數 | Trace 裡「執行後回傳: False」而且對方回 `[參數] item is empty`（Trace 記成 INFO，不會標 WARN） | 同機台、同服務、同參數算一個原因：失敗幾次、是不是每次都失敗、同一台的 SetPortInfo 有沒有帶機台名稱、同時載入的其他機台有沒有帶。例如 12/19 E0194465 回報 RTD（`ReportRTDService_RecordDB`）94 次都沒帶 `in_EQPName`。是設定問題，不算到個別批號 |
 | EAP 等機台回覆逾時 | Trace「等待 SxFy SecondaryIn 逾時」 | SML 有沒有送出請求、機台是不是太慢才回；S1F1 也逾時代表通訊中斷 |
@@ -289,6 +292,22 @@ EAP 這邊和 FDC 有關的紀錄有三種，FDC 頁整理前兩種：
 
 判斷寫在 `js/app.js` 的 `viewDiagnostic()` 和 `js/diagnostic.js`。
 
+## 取貨異常查證（取貨異常查證頁）
+
+- 每次取貨失敗一張卡片：作業結束、MVOUT、Auto Track Out、觸發劇本的機台事件（S6F11）、Unclamp 回報、取貨服務的回傳值、TransferJobID、錯誤訊息、回覆耗時。可以用盒號、批號、機台、Port 搜尋。
+- CMD、Trace 要同機台、同 Port、同盒號而且唯一才會配對；配對不唯一就寫「待確認」。SML 用觸發這次劇本的 TID＋CEID＋盒號核對，不看元件名稱。
+- 錯誤訊息被 Trace 截成「......」時，用同一個劇本後面的完整訊息補回來。
+- MVOUT 不等於出帳成功；沒有 Job ID 不等於天車故障。判斷寫在 `js/takeout.js`。
+
+## SPC 異常查證（SPC 異常查證頁）
+
+- 只查**開工前**的 DCOP 查詢（SPC_Data_Upload 劇本）。量測完成後的 SPC 上傳失敗（`UpLoad_SPC_DATA`）在「異常彙整」，這一頁上方會有連結。
+- 每次失敗一張卡片：派工檢查、上機、查批號、CMD 觸發、服務回什麼、後續錯誤、有沒有 JOB_START、盒子移走；同機台的通訊逾時只當參考。
+- 勾「顯示未確認結果的 CMD 觸發」會列出只有 CMD、沒有 Trace 可以確認結果的。
+- 判斷寫在 `js/spc.js`。**目前只用合成資料驗證過 HTTP 403**，還沒有真實 log。
+
+測試：`node test/jobs_check.js`、`node test/takeout_check.js`、`node test/spc_check.js`。
+
 **機台常數的標準值怎麼套用**：只用同一台機台、查詢當下已經出現過的 ECS_COMPARE 規格，不會拿別台的標準來比。SML 檔認不出是哪一台時，只有一台機台有這個規格才採用。標準值第一次出現之前的製程數值不判定，SML 卡片會寫有幾筆（例如 12/17 溫濕度 1,729 筆裡有 814 筆）。
 
 ## 檔案結構
@@ -300,6 +319,8 @@ js/parsers.js       三種 log 的解析器（瀏覽器與 Node 共用）
 js/app.js           網頁畫面與互動
 js/parser-worker.js 在背景解析 log，畫面不會卡住（用 http 開啟時才有；直接點開 index.html 會在前景解析，結果一樣）
 js/diagnostic.js    自動異常診斷的紀錄分類
+js/takeout.js       取貨異常的證據配對
+js/spc.js           開工前 SPC DCOP 查詢的證據配對
 data/dictionary.js  CEID / ALID 對照表（可自行編輯）
 test/parse_check.js 用 Node 跑解析器、印出統計，用來檢查解析是否正確
 test/analysis_check.js、test/diagnostic_check.js 跑整套分析和診斷頁，檢查 TID 配對、標準值套用、原因有沒有漏列

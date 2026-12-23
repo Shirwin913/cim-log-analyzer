@@ -36,6 +36,8 @@
     scenView: { q: '', sort: 'max' },
     paramView: { q: '', sel: null, lot: '', at: null, mode: 'param', eqp: '', ceid: '', handled: false },
     fdcView: { open: null },
+    takeoutView: { q: '' },
+    spcView: { q: '', all: false },
   };
   function defaultTl() {
     return { src: { CMD: true, SML: true, TRACE: true }, cat: '', q: '', from: null, to: null, lot: '', group: '', groupLabel: '', page: 0, open: null };
@@ -195,6 +197,11 @@
     supplementSteps();
     buildAutoTrackOut();
     S.jobs = buildJobs();
+    const takeTm = traceMachines();
+    S.takeouts = window.CimTakeout.build({events:S.ev,runs:S.runs,eqpOf:e=>{const v=S.mach.get(e.file)||takeTm.get(e.file)||'';return v.startsWith('dir:')?'':v;},smlEqpOf:e=>smlEqpOf(e.file,takeTm)});
+    const spcOwners=new Map();
+    for(const e of S.ev){if(e.src==='SML')continue;let a=spcOwners.get(e.file);if(!a)spcOwners.set(e.file,a=new Set());if(e.eqp)a.add(e.eqp);if(e.src==='TRACE')for(const m of (e.text||'').matchAll(/\bE\d{7}\b/g))a.add(m[0]);else{const m=String(e.data?.MESSAGE||'').match(/\bEQP:\s*(E\d{5,})/);if(m)a.add(m[1]);}}
+    S.spcCases = window.CimSpc.build({events:S.ev,runs:S.runs,eqpOf:e=>{const a=spcOwners.get(e.file);return a?.size===1?[...a][0]:'';}});
     S.arrivals = buildArrivals();
     S.ceidTbl = buildCeidTable();
     S.params = null; // 參數查詢的索引，用到時才建
@@ -2281,7 +2288,72 @@
     else if (S.tab === 'params') v.innerHTML = viewParams();
     else if (S.tab === 'fdc') v.innerHTML = viewFdc();
     else if (S.tab === 'diagnostic') v.innerHTML = viewDiagnostic();
+    else if (S.tab === 'takeout') v.innerHTML = viewTakeout();
+    else if (S.tab === 'spc') v.innerHTML = viewSpc();
     if (S.tab === 'overview') drawOverviewCharts();
+  }
+
+  function takeoutCard(c) {
+    const lines = [];
+    const push = (e,desc) => { if(e)lines.push({e,desc}); };
+    push(c.jobEnd,'JOB_END：機台製程結束');
+    push(c.mvout,'MVOUT：發起出站流程（不等於成功）');
+    push(c.ato?.ev,c.ato?.ok?'Auto Track Out 成功：'+c.ato.atoMessage:'Auto Track Out：回傳 '+(c.ato?.ret||'未知')+'；'+(c.ato?.atoMessage||'未回傳明確成功訊息'));
+    push(c.sml,'S6F11：TID '+c.logic?.tid+'，CEID '+c.logic?.ceid+'，FOUP '+c.box+'（同機台／盒號）');
+    push(c.smlCandidate,'S6F11 候選：TID '+c.logic?.tid+'／CEID '+c.logic?.ceid+'／盒號符合，但 SML 機台未確認');
+    push(c.logic?.ev,'Trace：CEID '+c.logic?.ceid+' → '+c.logic?.name+'（觸發此劇本）');
+    push(c.unclamp,'UN_CLAMP 回報成功');
+    push(c.request,'TAKE_OUT_FOUP：啟動取貨流程');
+    push(c.waitEnd,'劇本預設等待已結束（不是 WebService 等待逾時）');
+    push(c.src==='TRACE'?c.ev:null,window.CimTakeout.summary(c));
+    push(c.failReport,'EAP_TAKEOUT_FOUP：失敗回報');
+    lines.sort((a,b)=>a.e.ts-b.e.ts);
+    const direct=c.src==='TRACE';
+    const val=v=>v===undefined?'未記錄':v===''?'（空白）':v;
+    const raw=e=>'<button class="linkbtn" data-act="ctx" data-id="'+e.id+'">'+esc(e.file)+'：第 '+e.line+' 行</button>';
+    return '<div class="card"><div class="card-head"><div><h3>'+esc(c.box||'盒號未知')+'　'+esc(c.lot||'批號未能唯一確認')+'</h3><p class="desc">'+esc((c.eqp||'機台未知')+' / '+(c.port||'Port 未知')+' / '+fmt(c.ev.ts))+'</p></div>'+flowBadge('fail','取貨失敗')+'</div>'+
+      '<p><b>'+esc(window.CimTakeout.summary(c))+'</b></p>'+
+      (direct?'<div class="tbl-wrap"><table class="mini"><tbody>'+[['服務',c.service],['方法',c.method],['回傳',c.ret],['TransferJobID',val(c.id)],['out_Message',val(c.message)],['MQTT 回覆耗時',c.latency==null?'未記錄':c.latency+' ms'],['Topic（後端追查）',c.topic||'未記錄']].map(([a,b])=>'<tr><th>'+esc(a)+'</th><td class="mono wrap">'+esc(b)+'</td></tr>').join('')+'</tbody></table></div>':'')+
+      '<h3>CMD → Trace → SML 證據時間軸</h3><div class="tbl-wrap"><table class="mini"><thead><tr><th>時間</th><th>來源</th><th>證據</th><th>原始位置</th></tr></thead><tbody>'+lines.map(x=>'<tr><td>'+fmt(x.e.ts)+'</td><td>'+esc(SRC_LABEL[x.e.src])+'</td><td>'+esc(x.desc)+'</td><td>'+raw(x.e)+'</td></tr>').join('')+'</tbody></table></div>'+
+      '<p class="desc">'+esc((!c.sml?(c.smlCandidate?'SML 有候選，但機台未確認。':c.smlCoverage?'已載入鄰近 SML，未找到可唯一核對的觸發事件（S6F11）。':'未確認 SML 是否涵蓋異常當下；請補同機台、該時段 SML。'):'已核對同機台 TID、CEID 與盒號。')+(!c.unclamp?' CMD 未找到可唯一配對的 Unclamp 成功回報。':'')+(!c.ato?' 未確認 Auto Track Out 結果（僅 MVOUT 不代表成功）。':'')+(c.ambiguousReport?' CMD 失敗回報有多筆候選，未強制配對。':''))+'</p>'+
+      '<p><b>後續查證：</b>'+esc(direct?'請 CIM 依 WebService 方法、機台、Port、盒號、時間及 Topic 查後端紀錄，確認是否有產生 Transfer Job、拒絕原因。未回傳 Job ID 不等於確定未建立；不能據此判定天車實體故障。':'請補載同機台、同時段的 Trace，以確認 WebService、回傳值及失敗訊息。')+'</p></div>';
+  }
+  function viewTakeout(){
+    const list=S.takeouts||[],q=S.takeoutView.q.trim().toLowerCase();
+    const matched=list.filter(c=>!q||[c.box,c.lot,c.eqp,c.port,fmt(c.ev.ts)].some(v=>String(v||'').toLowerCase().includes(q)));
+    return '<div class="card"><h2>取貨異常查證</h2><p class="desc">先找 EAP_TAKEOUT_FOUP／LoadPortDemandTakeOutFOUP 失敗，再核對製程、出帳、Unclamp 和機台原始事件。全部於瀏覽器本機分析；ZIP 需先解壓縮。不同機台、Port、盒號或不確定關聯不會當作同一筆。</p><label>查盒號／批號／機台／Port <input type="search" id="takeoutQ" value="'+esc(S.takeoutView.q)+'" placeholder="輸入盒號等條件"></label>　共 '+matched.length+' / '+list.length+' 筆失敗</div>'+
+      (matched.length?matched.slice(0,100).map(takeoutCard).join('')+(matched.length>100?'<p>最多顯示 100 筆，請縮小查詢範圍。</p>':''):'<div class="card empty">未找到符合的取貨失敗紀錄；不代表此時段皆正常。</div>');
+  }
+
+  function spcCard(c) {
+    const rows=[], push=(e,label)=>{if(e)rows.push({e,label});};
+    push(c.ppc,'Pre Run Check 回報成功（不是開工）');
+    for(const e of c.reports)push(e,'另項 RTD 上報失敗：P0NA 不存於系統中（不等於 PPC 失敗）');
+    push(c.install,'FOUP Install SUCCESS：已上機');
+    push(c.getLot,'Get Lot Info SUCCESS');
+    push(c.request,'CMD：觸發 SPC_Data_Upload（不等於上傳成功）');
+    push(c.identity,'Trace：劇本 LI 身分（機台、Port、批號、盒號）');
+    if(c.kind==='dcop')push(c.ev,(c.service||'SPC 服務')+'.'+(c.method||'方法未記錄')+'：'+(c.http?'HTTP '+c.http:c.message||'回傳失敗'));
+    push(c.dep,'後續無法取得 PD[WebService1§out_Message]');
+    if(c.end!==c.dep)push(c.end,'走失敗路徑');
+    push(c.jobStart,'同次上機 JOB_START');
+    for(const e of c.offline)push(e,'機台狀態上報 OFFLINE 成功（同 Port，非批號專屬）');
+    push(c.remove,'FOUP Remove SUCCESS');
+    if(c.timeouts.length){
+      push(c.timeouts[0],'機台通訊逾時（鄰近時間窗首筆，TID '+(c.timeouts[0].tid??'未知')+'）');
+      if(c.timeouts.length>1){const e=c.timeouts[c.timeouts.length-1];push(e,'機台通訊逾時（鄰近時間窗末筆，TID '+(e.tid??'未知')+'；共 '+c.timeouts.length+' 筆）');}
+    }
+    rows.sort((a,b)=>a.e.ts-b.e.ts);
+    const raw=e=>'<button class="linkbtn" data-act="ctx" data-id="'+e.id+'">'+esc(e.file)+'：第 '+e.line+' 行</button>';
+    return '<div class="card"><div class="card-head"><div><h3>'+esc(c.box||'盒號未知')+'　'+esc(c.lot||'批號未知')+'</h3><p class="desc">'+esc([c.mach,c.eqp,c.port,c.oper?'站點 '+c.oper:'',fmt(c.ev.ts)].filter(Boolean).join(' / '))+'</p></div>'+flowBadge(c.kind==='dcop'?'fail':'pending',c.kind==='dcop'?'SPC 查詢失敗':'結果待查')+'</div><p><b>'+esc(window.CimSpc.summary(c))+'</b></p>'+
+      '<div class="tbl-wrap"><table class="mini"><thead><tr><th>時間</th><th>來源</th><th>證據</th><th>原始位置</th></tr></thead><tbody>'+rows.map(x=>'<tr><td>'+fmt(x.e.ts)+'</td><td>'+esc(SRC_LABEL[x.e.src])+'</td><td>'+esc(x.label)+'</td><td>'+raw(x.e)+'</td></tr>').join('')+'</tbody></table></div>'+
+      '<p class="desc">'+esc((!c.request?'未找到可唯一配對的 CMD 觸發；':'')+(!c.install?'未確認同一次上機；':'')+(!c.ppc?'未確認該次上機前 PPC；':'')+(c.install&&!c.jobStart?'本次上機區間未見 JOB_START；':'')+'通訊逾時及 RTD 上報失敗是獨立證據，不能直接判定為未開工原因。未見紀錄不等於實際未發生。')+'</p>'+
+      '<p><b>後續查證：</b>'+esc(c.kind==='dcop'?(c.http==='403'?'請 CIM／SPC 確認服務端拒絕請求的原因（授權或服務設定待查），不是已證實 DCOP 清單未設定。':'請 CIM／SPC 確認 DCOP 查詢失敗原因。')+' 核對後續 JOB_START、通訊、人工操作與配對 SML。':'請補載同機台、同時段 Trace，查 SPC_Data_Upload 劇本及 WebService 結果。')+'</p></div>';
+  }
+  function viewSpc(){
+    const list=S.spcCases||[],q=S.spcView.q.trim().toLowerCase(),matched=list.filter(c=>(S.spcView.all||c.kind==='dcop')&&(!q||[c.box,c.lot,c.eqp,c.mach,c.port,c.oper,fmt(c.ev.ts)].some(v=>String(v||'').toLowerCase().includes(q))));
+    const up=((S.incs||{}).list||[]).filter(i=>i.kind==='spc');
+    return '<div class="card"><h2>SPC 異常查證</h2><p class="desc">開工前 DCOP 查詢異常與量測完成後的 SPC 上傳失敗是不同階段。此頁查前者：核對 CMD 上機、PPC、Trace 查詢失敗、後續變數錯誤和 JOB_START。全部於瀏覽器本機處理；ZIP 需先解壓。</p><label>查盒號／批號／機台／站點 <input type="search" id="spcQ" value="'+esc(S.spcView.q)+'" placeholder="輸入查詢條件"></label> <label><input type="checkbox" id="spcAll" '+(S.spcView.all?'checked':'')+'> 顯示未確認結果的 CMD 觸發</label><p>查詢符合 '+matched.length+' 筆｜已確認查詢失敗 '+list.filter(c=>c.kind==='dcop').length+' 筆｜結果待查 '+list.filter(c=>c.kind==='unknown').length+' 筆</p>'+(up.length?'<p><b>這段 log 另有 '+up.length+' 個量測完成後的 SPC 上傳問題</b>，不在這一頁：'+up.slice(0,10).map(i=>'<button class="linkbtn" data-act="incopen" data-key="'+esc(i.key)+'">'+esc(i.title)+'</button>').join('、')+'</p>':'')+'</div>'+ (matched.length?matched.slice(0,100).map(spcCard).join('')+(matched.length>100?'<p>最多顯示 100 筆，請縮小查詢範圍。</p>':''):'<div class="card empty">未找到符合的 SPC 查詢失敗；不代表此時段皆正常。</div>');
   }
 
   function viewDiagnostic() {
@@ -2312,12 +2384,15 @@
     const DIFF = { value: '結果不同', path: '劇本路徑不同', content: '內容不同', missing: '成功批有，這批沒有這筆紀錄', nocov: '沒有 log，無法確認', notyet: '這批還沒做到這一步' };
     if (ref) { const res = compareLots(L,L.mainAttempt || 0,ref,ref.mainAttempt || 0); for (const src of ['CMD','SML','TRACE']) for (const r of res[src] || []) if (DIFF[r.d]) (r.d === 'nocov' || r.d === 'notyet' ? unsure : diffs).push(src+' '+(r.b || r.a).label+'：'+(r.why || DIFF[r.d])); }
     const bad = rows.filter(r => !r.ok); // 有正常回覆的 SML 只列在表格，不放進回報
-    const report = ['【Lot 異常診斷】','批號：'+L.lot,'機台：'+([...L.eqps].join('、') || '未知'),'站點：'+(L.oper || '未知'),'狀態：'+L.status,'LOG 時間：'+fmtRange(L.first,L.last),...ecs.map(f=>'ECS：'+f.param+'，標準 '+f.sys+'，實際 '+f.eqp),...bad.slice(0,30).map(r=>'['+r.level+'] '+(r.e?fmt(r.e.ts,false)+' ':'')+r.kind+'：'+r.msg),...(bad.length>30?['另有 '+(bad.length-30)+' 筆，請查原始紀錄。']:[]),...incs.slice(0,5).map(i=>'可能原因（規則推論）：'+i.title),...(ref?['參考批：'+ref.lot,...(diffs.length?diffs.slice(0,10):['和參考批沒有明顯差異'])]:[]),'結論：僅依已載入 LOG 判斷，未確認項目需現場複核。'].join('\n');
+    const takeouts = (S.takeouts||[]).filter(c=>c.lot===L.lot&&c.eqp&&L.eqps.has(c.eqp)&&L.cassettes.has(c.box)&&c.ev.ts>=L.first&&c.ev.ts<=L.last+180000&&(c.unclamp?L.events.some(e=>e.id===c.unclamp.id):false));
+    const spcs=(S.spcCases||[]).filter(c=>c.kind==='dcop'&&c.lot===L.lot&&c.eqp&&L.eqps.has(c.eqp)&&L.cassettes.has(c.box)&&(c.request?L.events.some(e=>e.id===c.request.id):c.ev.ts>=L.first&&c.ev.ts<=L.last));
+    const spcStatus=spcs.some(c=>c.install) ? '已確認曾上機（FOUP Install SUCCESS）；過帳／開工紀錄：'+L.status : L.status;
+    const report = ['【Lot 異常診斷】','批號：'+L.lot,'機台：'+([...L.eqps].join('、') || '未知'),'站點：'+(L.oper || '未知'),'狀態：'+spcStatus,'LOG 時間：'+fmtRange(L.first,L.last),...takeouts.map(c=>'取貨：'+window.CimTakeout.summary(c)),...spcs.map(c=>'SPC：'+window.CimSpc.summary(c)),...ecs.map(f=>'ECS：'+f.param+'，標準 '+f.sys+'，實際 '+f.eqp),...bad.slice(0,30).map(r=>'['+r.level+'] '+(r.e?fmt(r.e.ts,false)+' ':'')+r.kind+'：'+r.msg),...(bad.length>30?['另有 '+(bad.length-30)+' 筆，請查原始紀錄。']:[]),...incs.slice(0,5).map(i=>'可能原因（規則推論）：'+i.title),...(ref?['參考批：'+ref.lot,...(diffs.length?diffs.slice(0,10):['和參考批沒有明顯差異'])]:[]),'結論：僅依已載入 LOG 判斷，未確認項目需現場複核。'].join('\n');
     const dk = D.draftKey = L.lot+'|'+L.mach+'|'+L.first, edited = D.drafts.get(dk);
     D.report = report;
     const link = e => e && Number.isInteger(e.id) ? '<button class="linkbtn" data-act="ctx" data-id="'+e.id+'">'+fmt(e.ts,false)+'</button>' : '—';
-    return '<div class="card"><h2>自動異常診斷</h2><p class="desc">本機規則分析；缺少紀錄不等於作業失敗，可能原因需人工確認。</p><label>批號／站次 <select id="diagLot">'+S.lots.map(x=>'<option value="'+esc(x.vkey)+'"'+(x===L?' selected':'')+'>'+esc(x.vkey+' '+[...x.eqps].join('/')+' '+(x.oper||''))+'</option>').join('')+'</select></label> <button class="btn" data-act="diagcompare">'+(D.compare?'關閉':'執行')+'成功批比對</button><p>'+esc(L.status+'｜'+L.flow.verdict)+'</p></div>'+
-      '<div class="card"><h2>異常證據與待確認事項</h2><table class="mini"><thead><tr><th>時間</th><th>判定</th><th>類別</th><th>紀錄</th></tr></thead><tbody>'+rows.slice(0,200).map(r=>'<tr><td>'+link(r.e)+'</td><td>'+esc(r.level)+'</td><td>'+esc(r.kind)+'</td><td>'+esc(r.msg)+'</td></tr>').join('')+'</tbody></table><p class="desc">共 '+rows.length+' 筆，最多顯示 200 筆；無紀錄不代表正常。</p></div>'+
+    return '<div class="card"><h2>自動異常診斷</h2><p class="desc">本機規則分析；缺少紀錄不等於作業失敗，可能原因需人工確認。</p><label>批號／站次 <select id="diagLot">'+S.lots.map(x=>'<option value="'+esc(x.vkey)+'"'+(x===L?' selected':'')+'>'+esc(x.vkey+' '+[...x.eqps].join('/')+' '+(x.oper||''))+'</option>').join('')+'</select></label> <button class="btn" data-act="diagcompare">'+(D.compare?'關閉':'執行')+'成功批比對</button><p>'+esc(spcStatus+'｜'+L.flow.verdict)+'</p></div>'+
+      takeouts.map(takeoutCard).join('')+spcs.map(spcCard).join('')+'<div class="card"><h2>異常證據與待確認事項</h2><table class="mini"><thead><tr><th>時間</th><th>判定</th><th>類別</th><th>紀錄</th></tr></thead><tbody>'+rows.slice(0,200).map(r=>'<tr><td>'+link(r.e)+'</td><td>'+esc(r.level)+'</td><td>'+esc(r.kind)+'</td><td>'+esc(r.msg)+'</td></tr>').join('')+'</tbody></table><p class="desc">共 '+rows.length+' 筆，最多顯示 200 筆；無紀錄不代表正常。</p></div>'+
       '<div class="card"><h2>ECS 與可能原因</h2>'+ecs.map(f=>'<p>'+esc(f.param+'：標準 '+f.sys+'／實際 '+f.eqp)+' '+link(f.evs[0])+'</p>').join('')+incs.map(i=>'<p>'+esc(i.title)+' <button class="linkbtn" data-act="incopen" data-key="'+esc(i.key)+'">查看既有原因分析</button></p><p class="desc">'+esc((i.todo||[]).join('；'))+'</p>').join('')+(!ecs.length&&!incs.length?'<p>沒有足夠證據定位原因。</p>':'')+'</div>'+
       (D.compare?'<div class="card"><h2>成功批比對</h2>'+(ref?'<p>參考批：'+esc(ref.lot)+'</p>'+(diffs.length?diffs.slice(0,50).map(x=>'<p>'+esc(x)+'</p>').join(''):'<p>沒有明顯差異。</p>')+(unsure.length?'<details class="small"><summary>無法確認的步驟 '+unsure.length+' 項</summary>'+unsure.slice(0,50).map(x=>'<p>'+esc(x)+'</p>').join('')+'</details>':''):'<p>找不到同機台、同站、同 Recipe 的完整參考批。</p>')+'</div>':'')+
       '<div class="card"><h2>LINE 回報草稿</h2><p class="desc">可以直接修改，切換批號、頁籤或執行比對都會保留你改的內容。要用目前的分析重寫，按「重新產生」。</p><textarea id="diagReport" rows="12" style="width:100%;box-sizing:border-box">'+esc(edited ?? report)+'</textarea><button class="btn" data-act="diagcopy">複製回報</button> <button class="btn" data-act="diagreset">重新產生</button></div>';
@@ -2949,15 +3024,16 @@
     for (const [eqp, evs] of rtdBy) {
       const f = e => { const t = msgOf(e), g = n => (t.match(new RegExp(n + ':(\\w*)')) || [])[1] || ''; return { conn: g('Conn_Status'), acc: g('Access_Mode'), mode: g('RTD_Mode') }; };
       const modes = [...new Set(evs.map(e => f(e).mode))].filter(Boolean);
-      const inc = mk({ kind: 'rtd', sev: 'warn', eqp, title: modes.length ? '派工系統（RTD）把 ' + eqp + ' 設成 ' + modes.join('／') + '，EAP 不自動要貨' : '派工系統（RTD）沒有設定 ' + eqp + ' 的模式（RTD_Mode 是空的），EAP 不自動要貨' });
+      const onlySel = modes.length > 0 && modes.every(m => m === 'SELECT'); // 人工指定派工是正常的派工方式
+      const inc = mk({ kind: 'rtd', sev: onlySel ? 'normal' : 'warn', eqp, title: modes.length ? '派工系統（RTD）把 ' + eqp + ' 設成 ' + modes.join('／') + '，EAP 不自動要貨' : '派工系統（RTD）沒有設定 ' + eqp + ' 的模式（RTD_Mode 是空的），EAP 不自動要貨' });
       claim(inc, evs);
       const cmdEvs = evs.filter(e => e.src === 'CMD');
       for (const e of (cmdEvs.length ? cmdEvs : evs).slice(0, 12)) { const v = f(e); step(inc, e, 'P' + String(e.port || '').padStart(2, '0') + ' 要貨被擋：RTD_Mode <b>' + esc(v.mode || '?') + '</b>，機台 ' + esc(v.conn) + '，Port ' + esc(v.acc)); }
       const okState = evs.some(e => { const v = f(e); return v.conn === 'ONLINE_REMOTE' && v.acc === 'AUTO'; });
-      inc.cause = (modes.length ? '派工系統（RTD）這台機台的模式是 <b>' + esc(modes.join('／')) + '</b>（' + (modes.includes('SELECT') ? '選批模式，由派工系統挑批派貨' : '不是 AUTO') + '）。' : '派工系統回的 RTD_Mode 是<b>空的</b>，代表派工系統沒有設定這台機台的模式。') + 'EAP 要貨前會先檢查 RTD_Mode，不是 AUTO 就不送要貨。' +
-        (okState ? '有幾次機台是 REMOTE、Port 是 AUTO 也一樣被擋，所以是<b>派工系統的設定</b>，不是機台的狀態。' : '');
+      inc.cause = (modes.length ? '派工系統（RTD）這台機台的模式是 <b>' + esc(modes.join('／')) + '</b>（' + (modes.includes('SELECT') ? '人工指定派工模式，並非異常' : '不是 AUTO') + '）。' : '派工系統回的 RTD_Mode 是<b>空的</b>，代表派工系統沒有設定這台機台的模式。') + 'EAP 要貨前會先檢查 RTD_Mode，不是 AUTO 就不送要貨。' +
+        (okState ? '有幾次機台是 REMOTE、Port 是 AUTO 也一樣被擋，這些是 EAP 主動要貨被拒，不代表人工指定派工失敗。' : '');
       inc.impact = '這 ' + evs.length + ' 次 EAP 都沒有自動要貨。';
-      inc.todo = ['確認派工系統是不是故意設成 ' + (modes[0] || '非 AUTO') + '（例如人工選批）；要讓 EAP 自動要貨，請派工系統改成 AUTO。'];
+      inc.todo = onlySel ? ['人工指定派工時不用處理。如果這台應該要自動要貨，再請派工系統確認模式。'] : ['確認派工系統為什麼不是 AUTO（目前是 ' + (modes.join('／') || '空的') + '）；要讓 EAP 自動要貨，請派工系統改成 AUTO。'];
     }
 
     // 5b. 派工系統沒有登記這個 Port（「不存於系統中」）
@@ -3017,6 +3093,26 @@
         inc.impact = rtd ? '上面列出的回報都沒有送進派工系統（' + evs.length + ' 次）。對派工的實際影響從 log 看不出來，要問派工系統。' : '這 ' + evs.length + ' 次的資料都沒有送出去。';
         inc.todo = ['請 EAP 檢查劇本 ' + [...new Set(evs.map(e => e.tag))].join('、') + ' 的 ' + [...new Set(evs.map(e => e.component))].join('、') + ' 元件，參數 ' + arg + ' 綁到哪個變數。'].concat(rtd ? ['請派工系統確認少了這些回報有沒有影響派工或盒子位置。'] : []);
       }
+    }
+
+    // 5b-3. 開工前 SPC DCOP 查詢失敗（SPC_Data_Upload 劇本），同機台、同服務、同 HTTP 碼算一個原因
+    const dcopBy = new Map();
+    for (const c of S.spcCases || []) if (c.kind === 'dcop') { const eqp = c.eqp || eqpOf(c.ev), k = [eqp, c.service, c.method, c.http].join('|'); if (!dcopBy.has(k)) dcopBy.set(k, []); dcopBy.get(k).push(c); }
+    for (const list of dcopBy.values()) {
+      const c0 = list[0], eqp = c0.eqp || eqpOf(c0.ev), what = c0.http ? 'HTTP ' + c0.http + (c0.http === '403' ? ' Forbidden' : '') : '服務回傳失敗', api = [c0.service, c0.method].filter(Boolean).join('.') || 'SPC 服務';
+      const inc = mk({ kind: 'dcop', sev: 'warn', eqp, title: '開工前 SPC DCOP 查詢失敗：' + what + (list.length > 1 ? '（' + list.length + ' 次）' : '') });
+      for (const c of list) claim(inc, c.run.lines.filter(e => e.cat && free(e)));
+      for (const c of list.slice().sort((a, b) => a.ev.ts - b.ev.ts).slice(0, 8)) {
+        if (c.request) step(inc, c.request, 'CMD 觸發 SPC_Data_Upload：盒號 ' + esc(c.box) + '，批號 ' + esc(c.lot));
+        step(inc, c.ev, esc(api) + '：<b>' + esc(what) + '</b>' + (c.message ? '，' + esc(c.message) : ''));
+        if (c.dep) step(inc, c.dep, '後面要用的 out_Message 取不到' + (c.end ? '，劇本走失敗路徑' : ''));
+        if (c.jobStart) step(inc, c.jobStart, '同一次上機後來有 JOB_START');
+      }
+      inc.steps.sort((a, b) => a.ts - b.ts);
+      const started = list.filter(c => c.jobStart).length;
+      inc.cause = 'EAP 開工前向 <b>' + esc(api) + '</b> 查 DCOP（量測清單），' + (c0.http ? '對方回 <b>' + esc(what) + '</b>' + (c0.http === '403' ? '，也就是服務<b>拒絕這個請求</b>。這不代表 DCOP 沒有設定' : '') : '對方回傳失敗' + (c0.message ? '：' + esc(c0.message) : '')) + '。';
+      inc.impact = '查詢失敗 ' + list.length + ' 次；之後 ' + started + ' 次有看到 JOB_START，' + (list.length - started) + ' 次沒看到（沒看到不等於沒開工）。';
+      inc.todo = [c0.http === '403' ? '請 CIM／SPC 確認服務為什麼拒絕：授權、帳號或服務設定。' : '請 CIM／SPC 查 ' + api + ' 失敗的原因。', '到「SPC 異常查證」看每一次的完整證據。'];
     }
 
     // 5c. 機台送了 EAP 沒有定義的事件（S6F11 收到未定義的事件）
@@ -3893,7 +3989,8 @@
     e._origCat = e.cat; e._origTitle = e.title; e._runFail = true; e._lc = undefined;
     e.cat = 'fail';
     const ws = r.ws.filter(w => /^false$/i.test(w.ret)).map(w => (w.method || w.comp) + ' 回傳 False');
-    e.title = '劇本 ' + r.name + ' 走到失敗分支' + (ws.length ? '：' + [...new Set(ws)].join('、') : '') + (r.msg ? '：' + r.msg : '');
+    const http = r.lines.find(x => x.svcHttp); // 服務回 HTTP 4xx／5xx 的那一行，標題要看得到
+    e.title = '劇本 ' + r.name + ' 走到失敗分支' + (ws.length ? '：' + [...new Set(ws)].join('、') : '') + (http ? '：' + http.svcHttp : '') + (r.msg ? '：' + r.msg : '');
   }
 
   const RUN_ST = {
@@ -4097,30 +4194,36 @@
     // 沒有 Trace 的時段：用 CMD 的回報補上
     for (const e of S.ev) {
       if (e.src !== 'CMD' || e.tag !== 'REPORT_MSG') continue;
-      const m = e.title.match(/^EAP_(DEMAND_PROD|TAKEOUT_FOUP)\s+(.*)$/);
-      if (!m) continue;
-      const kind = m[1] === 'DEMAND_PROD' ? 'in' : 'out', id = g(m[2], /TransferJobID_(\w+)/) || '';
-      if (jobs.some(j => j.kind === kind && (id ? j.id === id : Math.abs(j.ts - e.ts) < 5000))) continue;
-      const fm = S.mach && S.mach.get(e.file);
-      jobs.push({ kind, src: 'CMD', ts: e.ts, ev: e, eqp: g(m[2], /EQP:(\w+)/) || (e.eqp || '') || (fm && !fm.startsWith('dir:') ? fm : ''), port: g(m[2], /Port:(\w+)/) || (e.port ? 'P0' + e.port : ''),
-        foup: id ? id.slice(0, 8) : '', id, ok: e.cat !== 'fail' && !!id, msg: id ? '' : m[2], trig: null });
+      const event=e.data?.EVENT || '', message=String(e.data?.MESSAGE??'');
+      if (!/^EAP_(DEMAND_PROD|TAKEOUT_FOUP)$/.test(event)) continue;
+      const kind = event==='EAP_DEMAND_PROD'?'in':'out', id=g(message,/TransferJobID_(\w+)/)||'';
+      const fm=S.mach&&S.mach.get(e.file), eqp=g(message,/EQP:(\w+)/)||e.eqp||(fm&&!fm.startsWith('dir:')?fm:'');
+      const port=window.CimTakeout.port(g(message,/Port:(\w+)/)||e.port), foup=e.cassette||(id?id.slice(0,8):'');
+      // Trace 已經有同一筆就不重複列。要貨失敗本來就沒有盒號，所以缺的欄位不比，兩邊都有才要一樣
+      const sameOr=(a,b)=>!a||!b||a===b;
+      if (jobs.some(j=>j.kind===kind&&(id?j.id===id:j.src==='TRACE'&&!j.id&&Math.abs(j.ts-e.ts)<5000&&sameOr(j.eqp,eqp)&&sameOr(window.CimTakeout.port(j.port),port)&&sameOr(j.foup,foup)))) continue;
+      jobs.push({kind,src:'CMD',ts:e.ts,ev:e,eqp,port,foup,id,ok:e.cat!=='fail'&&!!id,msg:id?'':message,trig:null});
     }
     jobs.sort((a, b) => a.ts - b.ts);
     const s6 = (S.byTag.get('SML|S6F11') || []).filter(e => /^(87501|87532|87561)$/.test(e.ceid));
+    // 搬出是作業後的事：取這之前最後有紀錄的那一批（10 分鐘內），不能拿時間接近的下一批
+    const lastLot = (j, ok) => {
+      let best = null, bt = j.ts - 10 * MIN;
+      for (const L of S.lots) {
+        if ((j.eqp && L.eqps.size && !L.eqps.has(j.eqp)) || !ok(L)) continue;
+        let t = -Infinity;
+        for (const e of L.events) if (e.ts <= j.ts + 3000 && e.ts > t) t = e.ts;
+        if (t > bt) { bt = t; best = L; }
+      }
+      return best ? best.lot : '';
+    };
     for (const j of jobs) {
       j.lot = '';
       if (!j.foup) {
         // 產生失敗的搬出指令沒有盒號：對到同機台、在這之前最後有紀錄的批號（10 分鐘內）
         // 例如作業結束後要退盒，或進站失敗（RUN_FAIL）後要退盒
         if (j.kind === 'out') {
-          let best = null, bt = j.ts - 10 * MIN;
-          for (const L of S.lots) {
-            if (j.eqp && L.eqps.size && !L.eqps.has(j.eqp)) continue;
-            let t = -Infinity;
-            for (const e of L.events) if (e.ts <= j.ts + 3000 && e.ts > t) t = e.ts;
-            if (t > bt) { bt = t; best = L; }
-          }
-          if (best) j.lot = best.lot;
+          j.lot = lastLot(j, () => true);
         }
         continue;
       }
@@ -4142,7 +4245,8 @@
       // 同一個盒號、時間最接近的批號（CMD 可能比 Trace 早結束，所以容許到最後一筆紀錄後 2 小時）
       const cands = S.lots.filter(L => L.cassettes.has(j.foup) && j.ts >= L.first - 30 * MIN && j.ts <= L.last + 2 * HOUR);
       cands.sort((a, b) => Math.abs(a.first - j.ts) - Math.abs(b.first - j.ts));
-      if (cands.length) j.lot = cands[0].lot;
+      if (j.kind === 'out') j.lot = lastLot(j, L => L.cassettes.has(j.foup)) || (cands.find(L => L.first <= j.ts) || {}).lot || lastLot(j, L => !L.cassettes.size);
+      else if (cands.length) j.lot = cands[0].lot;
     }
     return jobs;
   }
@@ -4548,7 +4652,7 @@
       .map(([c, t]) => '<span class="mt-key"><i class="' + c + '"></i>' + t + '</span>').join('');
     return '<div class="card"><h2>機台模式時間軸</h2><p class="desc">每台機台的連線、各 Port 存取模式、派工系統（RTD）模式，和同一時間在機台上的批號。' +
       '一個狀態從這筆紀錄持續到下一筆不同的紀錄，第一筆之前留白；超過 30 分鐘沒有任何紀錄的時段畫成虛線「沒有紀錄」，那段期間的狀態不確定；滑過色塊看起訖時間和依據，點色塊看原始紀錄，點批號打開批號頁。' +
-      '派工模式只出現在要貨／退盒的回覆訊息：<b>SELECT</b> 時 EAP 自己要貨會被拒絕（「RTD Mode不是AUTO」），改由派工系統選批後送派工檢查。' +
+      '派工模式只出現在要貨／退盒的回覆訊息：<b>SELECT</b> 時 EAP 自己要貨會被拒絕（「RTD Mode不是AUTO」），仍可由人員指定派工，是否成功須核對指令及回覆。' +
       '另外，派工系統送派工檢查後盒子到站、EAP 卻沒有要貨也沒有搬運單，也推斷當時是 SELECT，從派工檢查那一刻開始畫（滑過色塊會寫「推斷」）。</p>' +
       '<div class="mt-keys">' + key + '</div>' + cards.join('') + '</div>';
   }
@@ -4777,7 +4881,7 @@
       ['到站（沒有搬入指令）', arr.length],
       ['平均搬入時間', (() => { const d = jobs.filter(j => j.kind === 'in' && j.done).map(j => j.done.ts - j.ts); return d.length ? fmtDur(Math.round(d.reduce((a, b) => a + b, 0) / d.length)) : '—'; })()]]
       .map(([k, v]) => '<div class="tile static"><div class="k">' + k + '</div><div class="v">' + (typeof v === 'number' ? num(v) : v) + '</div></div>').join('');
-    return machineTimeline() + smlCard() + '<div class="card"><h2>搬運指令</h2><p class="desc">EAP 向派工系統（RTD）要求搬入或搬出盒子的紀錄。' +
+    return machineTimeline() + smlCard() + '<div class="card"><h2>搬運指令</h2><button class="btn small" data-act="takeoutopen">取貨異常查證</button><p class="desc">EAP 向派工系統（RTD）要求搬入或搬出盒子的紀錄。' +
       '搬入：機台報「料已移走」（CEID 87501）後，DEMAND_PROD 呼叫 LoadPortDemandProd；搬出：機台報「可以卸盒」（CEID 87589）後，TAKE_OUT_FOUP 呼叫 LoadPortDemandTakeOutFOUP。' +
       '成功會回傳 TransferJobID（盒號 + 產生時間）。有 Trace 的時段資料最完整；沒有 Trace 時改用 CMD 的回報，沒有觸發時間。' +
       '盒子到站的時間來自機台回報的 MATERIAL_ARRIVED（Trace／SML），沒有的話用 CMD 的 EAP_FOUP_INSTALL_EQP_CHECK／EAP_FOUP_INSTALL_EQP。' +
@@ -4870,7 +4974,8 @@
     const t = ev.target.closest('[data-act]');
     if (!t || ev.target.closest('input[type=checkbox]')) return;
     const a = t.dataset.act;
-    if (a === 'diagcompare') { S.diag.compare = !S.diag.compare; render(); }
+    if (a === 'takeoutopen') {S.tab='takeout';S.takeoutView.q='';render();window.scrollTo({top:0});}
+    else if (a === 'diagcompare') { S.diag.compare = !S.diag.compare; render(); }
     else if (a === 'diagreset') { S.diag.drafts.delete(S.diag.draftKey); $('#diagReport').value = S.diag.report; status('已用目前的分析重新產生', 2000); }
     else if (a === 'diagcopy') { const el = $('#diagReport'); el.select(); if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(el.value).then(()=>status('已複製',2000)).catch(()=>status('請按 Ctrl+C 複製',3000)); else status('請按 Ctrl+C 複製',3000); }
     else if (a === 'tlcat') goTimeline({ cat: t.dataset.cat });
@@ -4890,7 +4995,7 @@
     else if (a === 'grouptl') {
       const g = S.groups.find(x => x.key === t.dataset.key);
       goTimeline({ group: g.key, groupLabel: CATS[g.cat].label + ' ' + g.title });
-    } else if (a === 'ctx' && (S.tab === 'lots' || S.tab === 'transfer' || S.tab === 'anomaly' || S.tab === 'params' || S.tab === 'fdc' || S.tab === 'diagnostic' || t.closest('#drawer'))) {
+    } else if (a === 'ctx' && (S.tab === 'lots' || S.tab === 'transfer' || S.tab === 'anomaly' || S.tab === 'params' || S.tab === 'fdc' || S.tab === 'diagnostic' || S.tab === 'spc' || S.tab === 'takeout' || t.closest('#drawer'))) {
       // 批次追蹤、搬運頁：在右側面板看詳細，不跳到時間軸
       openDrawer({ ev: S.all[+t.dataset.id] });
     } else if ((a === 'runopen' || a === 'runtl') && (S.tab === 'lots' || S.tab === 'transfer' || S.tab === 'anomaly' || S.tab === 'params' || S.tab === 'fdc') && !t.closest('#drawer')) {
@@ -4953,11 +5058,11 @@
         S.paramView.q = el.value; render();
         const n = document.getElementById(id); if (n) { n.focus(); n.setSelectionRange(pos, pos); }
       }, 250);
-    } else if (id === 'lotQ' || id === 'scenQ') {
+    } else if (id === 'lotQ' || id === 'scenQ' || id === 'takeoutQ' || id === 'spcQ') {
       clearTimeout(debounce);
       const el = ev.target, pos = el.selectionStart;
       debounce = setTimeout(() => {
-        if (id === 'lotQ') S.lotView.q = el.value; else S.scenView.q = el.value;
+        if (id === 'lotQ') S.lotView.q = el.value; else if(id==='takeoutQ') S.takeoutView.q=el.value; else if(id==='spcQ') S.spcView.q=el.value; else S.scenView.q = el.value;
         render();
         const n = document.getElementById(id); if (n) { n.focus(); n.setSelectionRange(pos, pos); }
       }, 250);
@@ -4967,7 +5072,8 @@
   function onChange(ev) {
     const t = ev.target;
     if (t.dataset.file !== undefined) { S.files[+t.dataset.file].on = t.checked; refreshActive(); return; }
-    if (t.id === 'paramLot') { setParamLot(t.value); render(); }
+    if (t.id === 'spcAll') { S.spcView.all=t.checked; render(); }
+    else if (t.id === 'paramLot') { setParamLot(t.value); render(); }
     else if (t.id === 'ceidEqp') { S.paramView.eqp = t.value; render(); }
     else if (t.id === 'ceidHandled') { S.paramView.handled = t.checked; render(); }
     else if (t.id === 'diagLot') { S.diag.key = t.value; render(); }
@@ -5019,7 +5125,7 @@
     $('#inFolder').onchange = e => { loadFiles([...e.target.files]); e.target.value = ''; };
     $('#inFiles').onchange = e => { loadFiles([...e.target.files]); e.target.value = ''; };
     $('#btnClear').onclick = () => {
-      S.files = []; S.tl = defaultTl(); S.paramView = { q: '', sel: null, lot: '', at: null, mode: 'param', eqp: '', ceid: '', handled: false }; S.anom = { cat: '', open: null }; S.lotView.sel = null; S.chartDay = ''; S.tab = 'overview';
+      S.files = []; S.takeoutView={q:''}; S.spcView={q:'',all:false}; S.tl = defaultTl(); S.paramView = { q: '', sel: null, lot: '', at: null, mode: 'param', eqp: '', ceid: '', handled: false }; S.anom = { cat: '', open: null }; S.lotView.sel = null; S.chartDay = ''; S.tab = 'overview';
       rebuild();
     };
     // 頂部快速查詢：批號或盒號 → 批次追蹤頁；完全符合某個批號就直接展開

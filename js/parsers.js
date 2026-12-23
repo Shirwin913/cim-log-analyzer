@@ -148,7 +148,7 @@
           ev.cat = isAlarmSet(d.ALCD) ? 'alarm' : null;
           ev.alarmClear = !isAlarmSet(d.ALCD);
         }
-        if (String(d.ACTION_RESULT) === 'False') ev.cat = 'fail';
+        if (/^false$/i.test(String(d.ACTION_RESULT).trim())) ev.cat = 'fail';
         // 另一種回報格式：Event／StatusDesc／Status（例如 EAP_EQP_AUTOSPC 量測資料檢查）
         if (/^false$/i.test(String(d.Status)) && (d.Event || d.StatusDesc)) ev.cat = 'fail';
         if (cmd === 'REPORT_MSG' && !d.EVENT && d.Event) ev.title = [val(d.Event), val(d.StatusDesc)].filter(Boolean).join('  ');
@@ -305,6 +305,9 @@
     if (ev.level === 'ERROR') ev.cat = 'error';
     else if (ev.level === 'WARN') ev.cat = /逾時|timeout/i.test(ev.text) ? 'timeout' : 'warn';
     else if (/逾時|timeout/i.test(ev.msg) && !/Timeout設定/.test(ev.msg)) ev.cat = 'timeout';
+    // SPC 開工前服務例外的堆疊包含 timeout 參數名稱，並不代表通訊逾時。
+    const spcHttp = ev.tag === 'SPC_Data_Upload' && /AutoSPCService\.|GetDCOPbyLotCurrentStep/.test(ev.text) && ev.text.match(/HTTP\s*(?:狀態|status)?\s*[:：]?\s*([45]\d\d)\b/i);
+    if (spcHttp) { ev.svcHttp='SPC DCOP 查詢 HTTP '+spcHttp[1]+(spcHttp[1]==='403'?' Forbidden':''); ev.cat='fail'; ev.title='SPC DCOP 查詢失敗：HTTP '+spcHttp[1]+(spcHttp[1]==='403'?' Forbidden':''); }
     // EAP 呼叫外部服務時必要參數是空的：對方回「[in_XXX] item is empty」、回傳 False，但 Trace 只記 INFO
     const emp = !ev.cat && /執行後回傳:\s*False/i.test(ev.text) && ev.text.match(/\[(\w+)\] item is empty/);
     if (emp) {
