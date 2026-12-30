@@ -2,7 +2,7 @@
 const fs=require('fs'),path=require('path'),vm=require('vm'),assert=require('assert');
 const root=path.join(__dirname,'..'),ctx={console,document:{addEventListener(){},querySelector(){return {hidden:false}}},setTimeout,clearTimeout,TextDecoder};
 ctx.window=ctx;vm.createContext(ctx);
-for(const f of ['data/dictionary.js','js/parsers.js','js/diagnostic.js','js/takeout.js','js/spc.js'])vm.runInContext(fs.readFileSync(path.join(root,f),'utf8'),ctx);
+for(const f of ['data/dictionary.js','js/parsers.js','js/diagnostic.js','js/takeout.js','js/spc.js','js/sorter.js','js/flowcheck.js'])vm.runInContext(fs.readFileSync(path.join(root,f),'utf8'),ctx);
 vm.runInContext(fs.readFileSync(path.join(root,'js/app.js'),'utf8').replace(/\r/g,'').replace('    render();\n  }\n\n  /* ================= 衍生資料','  }\n\n  /* ================= 衍生資料').replace('  init();','  window.test={S,rebuild,viewSpc,viewTakeout,viewDiagnostic};'),ctx);
 const {S,rebuild,viewSpc,viewDiagnostic}=ctx.test,eq='E0000001',box='DEMO0001';
 const cmd=(t,d)=>'2026-01-01 '+t+' [INFO] [PROCESS] '+JSON.stringify({CMD:'REPORT_MSG',PORTID:'1',CASSETTEID:box,LOT_ID:'NA',...d});
@@ -28,5 +28,5 @@ assert(S.ev.some(e=>e._runFail&&/403/.test(e.title)));
 assert.equal(S.incs.list.find(i=>i.kind==='rtd').sev,'normal');
 assert(S.ev.filter(e=>e.cat).every(e=>S.incs.of.has(e.id)));
 assert.equal(viewSpc().split('SPC 查詢失敗</').length-1,1);
-S.diag={key:S.lots.find(L=>L.lot==='LOTAAA').vkey,compare:false};viewDiagnostic();assert.equal((S.diag.report.match(/^SPC：/gm)||[]).length,1);
+S.diag={key:S.lots.find(L=>L.lot==='LOTAAA').vkey,compare:false};viewDiagnostic();assert.equal((S.diag.full.match(/^SPC：/gm)||[]).length,1);
 console.log('jobs: no duplicates, takeout lot, DCOP cause, SELECT severity passed');

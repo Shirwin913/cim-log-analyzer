@@ -152,7 +152,7 @@ CEID 名稱會顯示在時間軸、事件詳細和劇本卡片上，「劇本耗
 
 - 重新上機（多次 MVIN）時，比對的是作業開始前的最後一次進站。
 - **開門掃片**：依盒號從 SML 找出 SEMI E87 的確認過程：① 第 1 次 `S3F17 ProceedWithCarrier`（確認盒號）→ ② 機台掃片 `S6F11 CEID 87543`（每格狀態：1 空、3 有片；0、2、4 疊片、5 斜插會標成異常）→ ③ Trace 的 `SlotMapCompareService` 和 MES 比對片數 → ④ 第 2 次 `S3F17 ProceedWithCarrier`（帶 Slot Map、片數和每格片號）。兩次都要看機台回覆的 `S3F18` ACK=0。下方用格子顯示每一格有沒有片和片號。目前 EAP 設定只比對片數、不比對位置。沒有 SML 的時段會註明查不到。
-- **每片詳細結果（片號、刻號）**：在開門掃片卡片下方點「展開每片詳細結果」，逐格列出：掃片狀態、EAP 指定的批號和片號（第 2 次 ProceedWithCarrier 的 CONTENTMAP）、機台回報片號（SML CEID 2 的 SubstrateID）、刻號（CEID 2 的 ScribeID，或 CMD `REMOTE_COMMAND_SEND` SubStrateReading 讀到的刻號）、時間，並和 MES 片號清單（Trace `out_WaferIDList`）比對，不一致的會標出來；有問題時會自動展開。最下面有開門掃片每一則原始訊息（S3F17、S3F18、CEID 87543、片數比對）的連結。人工上機、沒有 SML 的批號會列出讀到的刻號（不是每片都會讀）。
+- **每片詳細結果（片號、刻號）**：在開門掃片卡片下方點「展開每片詳細結果」，逐格列出：掃片狀態、EAP 指定的批號和片號（第 2 次 ProceedWithCarrier 的 CONTENTMAP）、機台回報片號（SML CEID 2 的 SubstrateID）、刻號（CEID 2 的 ScribeID，或 CMD `REMOTE_COMMAND_SEND` SubStrateReading 讀到的刻號）、時間，並和 MES 片號清單（Trace `out_WaferIDList`）比對，不一致的會標出來；有問題時會自動展開。Trace 只記這份清單的前 80 個字（大約 6 片），後面會截斷；看不到的片號標「log 的 MES 清單不完整，無法比對」，不算有問題，要到 MES 查。測試：`node test/wafer_check.js`。最下面有開門掃片每一則原始訊息（S3F17、S3F18、CEID 87543、片數比對）的連結。人工上機、沒有 SML 的批號會列出讀到的刻號（不是每片都會讀）。
 - **晶圓進度**：做完幾片、每片完成時間、和上一片隔多久、平均每片多久；作業中會顯示「正在做第幾片」。來源優先用 SML `CEID 10`（每做完一片送一次，帶片號和序號）；沒有 SML 時用 CMD `E142_OTHER_INFO_INSERT`（每片一筆，筆數和片數一致，依此推測，沒有片號）。CMD 的 `WAFER_COUNT` 是盒子移走時才一次送出全部 Slot，不是即時進度，所以只列在下方當作最後的片數回報。
 - **處理紀錄（精簡步驟／原始紀錄）**：預設「精簡步驟」，依階段（派工與到站 → 進站與確認 → 生產 → 完工與退盒）分組，每個 CMD 步驟一列並顯示中文名稱；結果回報 `REPORT_MSG` 合併到對應步驟的「結果」欄，連續的 `WAFER_COUNT` 合成一列，Trace 劇本收成一個按鈕（狀態＋耗時，點了看劇本完整紀錄），另外列出帶這個盒號的機台重要事件（SML）。要看每一行原文可切到「原始紀錄」。
 - **不帶批號的 CMD**：很多和批次有關的 CMD 沒有 `LOT_ID`（連動機台進站結果 `FUNCTION_EXECUTION MVIN_RESULT`、機台訊息 `EQP_MSG`、只帶盒號的 `GET_LOT_INFO`、`LIMITTABLE_CHECK`、`RMSII_COMPARE`、退盒、要貨、Map 上下傳…）。處理紀錄會依「同一個 CMD 檔（同一台機台）、Port 相同或沒帶 Port、時間在這批的範圍內」把它們歸進來，盒號相同的可往前多找 10 分鐘；列上會標「依時間推測」或「盒號相同」，同時段還有別批時標「⚠ 可能是另一批」。燈號、心跳、ADC、AHMS、警報、Port 狀態、讀刻號已在別的卡片處理，不放進來。`MVIN_RESULT` 回 False 會標失敗。
@@ -232,6 +232,7 @@ SML 是 EAP 和機台之間的原始 SECS 訊息，CMD、Trace 看不到的細�
 |---|---|---|
 | FDC 管制界線檢查沒過 | Trace LIMITTABLE_CHECK 失敗（CheckControlLimit 回 False）、同一次的 COMPARE_SCENARIO／PRE_RUN_CHECK 失敗 | aFDC 開關 → 呼叫 CheckControlLimit 帶的機台、chamber、配方 → 回傳值 → 派工檢查沒過；同機台同配方算一個原因 |
 | 機台常數比對失敗 | CMD EAP_ECS_COMPARE、PRE_RUN_CHECK、Trace ECS_COMPARE／COMPARE_SCENARIO／PRE_RUN_CHECK 失敗分支 | Trace 規格第幾列 → SML S2F13 第幾項 → S2F14 機台回的值 → 比對失敗 → 派工檢查沒過；附上這段 log 查了幾次、值有沒有變、有沒有 S2F15 寫入 |
+| 機台拒絕進貨／Slot Map 等待逾時 | CMD RUN_FAIL、REPORT_MSG（`SlotMapTimeOut`）、同一次的 Trace 進站劇本和 RUN_FAIL 劇本失敗分支 | 直接用「Slot Map 逾時查證」的結果：EAP 送 S3F17 → 機台回 S3F18（ACK 和訊息）→ EAP 等 Slot Map 事件 → 逾時 → 盒子移走。同機台、同 Port、同一種拒絕算一個原因；有被拒絕但沒等到逾時的次數分開寫。機台拒絕是「要處理」，其他是「要注意」 |
 | 機台拒絕回覆（SxF0） | SML S1F0／S6F0、Trace 同 TID 的逾時 | SML CEID 100 離線 → EAP 送查詢 → 機台回 F0 → 機台恢復 → EAP 沒認出 F0 等到逾時 → 回報 OFFLINE → 派工系統多久後才收到正確狀態 |
 | 量測資料異常、沒有出帳 | CMD UpLoad_SPC_DATA `Out_Result: false`、REPORT_MSG `EAP_EQP_AUTOSPC`（`Status: False`）、「Measurement Error – TrackOut Not Executed」 | 同機台同批號算一個原因，3 分鐘內算同一次作業：作業開始 → 每個量測項目上傳的值（`in_DataValue` 拆成「值@(x,y)」，值是 0 的標粗）→ AUTOSPC 檢查不過 → 沒有出帳；重做幾次都在同一點是 0，判斷成量測點本身量不到 |
 | MES 查不到批號 | GET_LOT_INFO 失敗（REPORT_MSG、RUN_FAIL、同訊息的 EQP_MSG）、同盒號的退盒失敗 | 盒號、Port、MES 回覆、退盒時 Port 是不是 MANUAL、之後同盒號有沒有查到批號。訊息是 `DCOPList:Null_Value` 時改判成「這批在這站沒有設定 SPC 量測清單」：MES 有批號，是量測清單沒建；會列出之後進站時 `SPC_DCOPList` 補上的值 |
@@ -246,6 +247,10 @@ SML 是 EAP 和機台之間的原始 SECS 訊息，CMD、Trace 看不到的細�
 | 機台送了 EAP 沒處理的事件 | Trace「收到未定義的事件」 | SML 的 S6F11、EAP 略過 |
 | 劇本正常分支 | Trace「走失敗路徑」但劇本正常結束 | 把條件式翻成白話（例如 ALCD 07 是警報解除、S6F19 回覆裡 Port A 批號是空的） |
 | 機台警報 | 警報（CMD ALARM_REPORT、SML S5F1） | 同機台 5 分鐘內算一群，每個警報依文字分類（保養／開門維修、人工放取盒子、溫度穩定、搬送暫停、晶圓遺失、流量超限、上料失敗、光源亮度不足…）再組合，列出每個 ALID 多久後解除、當時在機台上的批號 |
+
+沒有規則的失敗回報，3 秒內同機台、同批號或盒號、訊息相容的 CMD RUN_FAIL、REPORT_MSG 和 Trace 劇本失敗算**同一次**，收成一列，標題用 log 寫的原因（例如「進站檢查失敗：EQP is not in Online Remote mode」）；30 分鐘內同樣的失敗併成一列並註明次數。合併只改呈現方式，異常筆數不變。
+
+排列順序：先看等級，同等級裡影響到批號的排前面，看不出原因的機台警報排最後，再依時間。
 
 沒有規則能判斷的，會自動列出第一次發生時同 TID、同一個劇本、同機台前後 15 秒在其他來源的紀錄，方便自己判斷。原因是規則推出來的，要修改或新增規則改 `js/app.js` 的 `diagnose()`；警報分類在 `ALARM_CAT`。
 
@@ -285,10 +290,15 @@ EAP 這邊和 FDC 有關的紀錄有三種，FDC 頁整理前兩種：
 
 選批號／站次後，由上到下是：
 
-- **異常證據與待確認事項**：依時間列出這批的紀錄。「已確認紀錄」是 log 裡真的有的失敗、錯誤、警報、逾時；「待確認」是標準流程缺步驟或順序不同；「資料不足」是沒看到 MVOUT 或 SML 回覆。點時間看原文。也會列出 SML 裡寫到這批批號、CJ 或盒號的請求（S3F17、S16F15、S14F9…）有沒有收到回覆；有回覆不代表機台接受。
-- **ECS 與可能原因**：機台常數不符的項目，以及原因分析裡和這批有關的原因。「要處理」的原因即使異常紀錄本身沒帶批號（例如 DCOPList 沒設定被退盒），只要原因分析對應到這批、同一台機台、時間重疊就會列。派工模式、一般警報這類不是針對這批的原因不列，請看異常彙整頁。
+- **結論**：這批最主要的原因、影響和建議，按「看證據」到異常彙整看完整證據鏈；其他原因列在下面。只有紀錄直接寫到這批（或當時機台上只有這批）的才當成這批的原因；寫的是別盒、或靠時間推算的，收在「同時段機台上的其他問題」，不寫成這批的原因。
+- **LINE 回報草稿**：預設是**精簡**版，最多 7 行：批號盒號、機台、狀況、原因、影響、請協助、另有。按「完整」看全部查證內容（同樣的內容只寫一次並註明次數）。可以直接改，精簡和完整各自保留，切換批號、頁籤或執行比對也會保留；按「重新產生」才會用目前的分析重寫。重新整理網頁或按「清除」就沒有了。正常的 SML 回覆不放進草稿。
 - **成功批比對**：只和同機台、同站、同 Recipe 的批比，找不到就不比。沒有 log、無法確認的步驟另外收合，不放進回報。
-- **LINE 回報草稿**：可以直接改，切換批號、頁籤或執行比對都會保留；按「重新產生」才會用目前的分析重寫。重新整理網頁或按「清除」就沒有了。正常的 SML 回覆不放進草稿。
+- **查證卡片**：Slot Map、取貨、SPC、Sorter、沒上機的 PPC。已經上機的 PPC 只供參考，收在最下面。
+- **異常證據與待確認事項**：依時間列出這批的紀錄。「已確認紀錄」是 log 裡真的有的失敗、錯誤、警報、逾時；「待確認」是標準流程缺步驟或順序不同；「資料不足」是沒看到 MVOUT 或 SML 回覆。點時間看原文。也會列出 SML 裡寫到這批批號、CJ 或盒號的請求（S3F17、S16F15、S14F9…）有沒有收到回覆；有回覆不代表機台接受。
+
+結論用的原因：原因分析裡和這批有關的，加上機台常數不符的項目。「要處理」的原因即使異常紀錄本身沒帶批號（例如 DCOPList 沒設定被退盒），只要原因分析對應到這批、同一台機台、時間重疊就會列。派工模式、一般警報這類不是針對這批的原因不列，請看異常彙整頁。
+
+測試：`node test/summary_check.js`。
 
 判斷寫在 `js/app.js` 的 `viewDiagnostic()` 和 `js/diagnostic.js`。
 
@@ -321,6 +331,8 @@ js/parser-worker.js 在背景解析 log，畫面不會卡住（用 http 開啟�
 js/diagnostic.js    自動異常診斷的紀錄分類
 js/takeout.js       取貨異常的證據配對
 js/spc.js           開工前 SPC DCOP 查詢的證據配對
+js/sorter.js        B8_SORT_01 上貨順序查證
+js/flowcheck.js     PPC／派工與 Slot Map 逾時的證據配對
 data/dictionary.js  CEID / ALID 對照表（可自行編輯）
 test/parse_check.js 用 Node 跑解析器、印出統計，用來檢查解析是否正確
 test/analysis_check.js、test/diagnostic_check.js 跑整套分析和診斷頁，檢查 TID 配對、標準值套用、原因有沒有漏列
@@ -341,3 +353,38 @@ node -e "process.argv.splice(1,0,'x');const fs=require('fs'),path=require('path'
 
 - 只認得目前這三種 log 格式；新格式需要在 `js/parsers.js` 加解析規則。
 - 單次載入建議在數百 MB 以內，太大時瀏覽器會變慢。
+
+## B8_SORT_01 上貨順序查證（V4.3）
+
+新分頁「Sorter 上貨查證」，保留 V4.1 取貨與 V4.2 SPC 功能。
+
+- FOSB 換 FOUP（6360）：P3／P4 放 FOSB，由 OP 刷 Barcode、操作機台；待螢幕顯示 Slot Map 成功後，P2 放空 FOUP。
+- FOUP 換 FOUP：P1 放產品 FOUP，待螢幕顯示 Slot Map 成功後，P2 放空 FOUP。
+- Port 作業模式：Auto 由系統派工、天車搬運；Manual 由人員手動放置。**P1～P4 均須等前一盒 Slot Map 成功後才可放下一盒**。
+- 載入 CMD、Trace、SML 後，依明確的機台名稱／機台 ID 將事件分組。不明機台名稱時，請先確認 Log 確為 B8_SORT_01，再於分頁手動選擇。已知其他機台不適用此規則。
+- 依成功的 `EAP_FOUP_INSTALL_EQP_CHECK`、`EAP_FOUP_INSTALL_EQP` 上貨回報及 `EAP_SLOTMAP_COMPARE` 成敗回報，按時間比對前盒與下一盒。相同 Port 的 Check 與後續相符 Install 合併；不同盒號不配對。明確的 Trace 重建 CMD 也可作為來源。
+- 「疑似順序異常」：先見下一盒上貨回報，才見前盒比對成功回報，或上貨前最近一次比對回報失敗。「Log 順序符合」：已見前盒成功回報再見後盒上貨。無前盒、回報缺漏／同時或重複上貨邊界不明等狀況列「待確認」。
+- **P2 空 FOUP** 除了前一盒，還要對到當時在機台上的產品 FOUP（P1）或 FOSB（P3、P4），它的 Slot Map 成功才算「Log 順序符合」。空 FOUP 比產品盒先放標「疑似順序異常」；Log 裡找不到產品盒、產品盒在 Log 開始前就放了、或只有較晚的 Install 回報而且時間太接近時，標「待確認」。
+- 可依批號、盒號、Port、時間與結果篩選，點擊檔名／行號看原始紀錄。自動辨識機台且批號、盒號、站次均吻合的疑似事件也會列入批次異常診斷與 LINE 草稿。
+- Slot Map 比對回報不一定等同於螢幕顯示成功時間，Install 回報也可能較實際放盒時間晚。本版不直接控制機台或派工；無 Log 紀錄不等於違規。FOSB、產品 FOUP、空 FOUP 的名稱為 Port 規則用途，非實物辨識。
+- 本版使用合成 Sorter 順序案例測試；待實際 B8_SORT_01 的 CMD／Trace／SML 確認此機台的 Slot Map 上報名稱及畫面時間關係。
+
+## PPC／派工與 Slot Map 逾時查證（V4.4）
+
+本版延續 V4.3，保留既有的自動診斷、取貨、SPC、Sorter 等功能。直接開啟根目錄 `index.html`，無須安裝 Node.js 或 Python。所有 Log 均在瀏覽器本機解析，ZIP Log（包括內層 ZIP）請先解壓縮；不同機台的 SML、Trace、CMD 建議分別保留在同一台機台的資料夾，再使用「選擇資料夾」一次載入。
+
+### PPC／派工查證
+- 查詢批號、盒號、機台、Recipe、實際 Port，區分 PPC 失敗（附 log 寫的原因）、PPC 成功待查派工、已見上機、重做後已上機四種結果。
+- 合併相鄰的同批、盒、機台 PPC_RESULT 與 REPORT_MSG，逐次顯示請求、成功／失敗、耗時與 ReportRTDService_RecordDB 的回傳。
+- 統計 P0NA 上報失敗、最後 PPC RTD 上報及同機台有相同錯誤但後續上機的其他批號數。P0NA 不能直接推定為派工失敗原因。
+- 核對該次檢查附近 EAP SetPortInfo 的連線、Port 狀態、Auto/Manual、當時其他批號最近一次 JOB_START 與當前載入範圍內各 Port 上貨紀錄。狀態與原始時間一併列出；未見 JOB_END 不等於實際仍在製程。
+- FOUP Install Check、Install、Get Lot Info、JOB_START、Remove 分開呈現；同盒實際 Port 不是 RTD 目的 Port 選擇邏輯。僅顯示有明確批號、盒號關聯的 EAP 搬運需求與回傳，不會把無 TransferJobID 記錄解釋為未建立指令。
+- 同批／盒相鄰同結果 PPC 以 30 分鐘及實際裝卸劃分查證群組；搜尋後續紀錄最多 60 分鐘，受下一檢查群組及已載入的時間窗限制。結果留待補 RTD/MCS，不假定 P02 故障或機台離線。
+
+### Slot Map 逾時查證
+- 依同次 Trace 劇本 LI 的機台／批號／盒號／Port、WaitEvent 開始與實際逾時，顯示 Monitor CEID 及實測等待時間；不把回報文字裡的編號當成 CEID。
+- 以 Trace S3F17/S3F18 的 TID、時間和 SML 的 ProceedWithCarrier、同盒／PTN、同檔案回覆核對 ACK、錯誤碼與原文。不同機台、同 TID 重用或多個候選不強制配對；若 SML 機台來源未確認，明確標為候選。
+- S3F18 拒絕後仍等待 Slot Map 事件的情況，明確區分 EAP 等待事件逾時與 SECS T3 Timeout。ACK 依 SEMI E87 判讀：1、2、3、5 為拒絕，4 為已接受稍後執行，6 為已執行但有錯誤，其他值需依機台定義判斷。機台已拒絕但還沒看到逾時（例如 log 提早結束）的也會列出。僅有 CMD 回報時列待補 Trace/SML，不斷言前置原因。
+- 依相同機台、盒號及作業邊界補上 PPC、上機、MVIN、TrackIn Check 失敗、取貨與移走的證據。可依批號、盒號、機台、Port、CEID 搜尋。
+- 兩個新頁籤皆可點擊原始檔名／行號，符合批號與機台的事件自動帶入「自動異常診斷」與 LINE 草稿。
+- 新增合成測試 `node test/flowcheck_check.js`。已使用近期實際 SCOP 與 OVEN Log 做解析、配對及卡片/LINE 文字整合驗證，舊功能迴歸測試亦通過。沒有附上實際 Log。
